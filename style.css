@@ -54,9 +54,7 @@ button:disabled,select:disabled{opacity:.5;cursor:not-allowed}
 .override-message{color:var(--mut);font-size:12px;margin-top:8px}
 .mode-controls{display:flex;flex-wrap:wrap;gap:8px;margin-top:16px}
 .mode-note{flex-basis:100%;color:var(--mut);font-size:12px}
-.help{display:inline-block;position:relative;vertical-align:middle;text-transform:none;letter-spacing:normal;font-weight:normal}
-.help summary{display:flex;align-items:center;justify-content:center;width:18px;height:18px;border:1px solid var(--mut);border-radius:50%;font-size:11px;line-height:1;list-style:none}
-.help summary::-webkit-details-marker{display:none}
-.help summary:focus-visible{outline:2px solid var(--cool);outline-offset:2px}
-.help>span{display:none;position:absolute;z-index:5;right:0;top:calc(100% + 6px);width:240px;max-width:70vw;padding:10px 12px;border:1px solid var(--border);border-radius:8px;background:var(--header);color:var(--tx);box-shadow:0 4px 18px var(--shadow);font-size:13px;line-height:1.45;text-align:left}
-.help[open]>span,.help:hover>span,.help:focus-within>span{display:block}
+.help{display:inline-flex;position:relative;vertical-align:middle;align-items:center;justify-content:center;width:18px;height:18px;border:1px solid var(--mut);border-radius:50%;font-size:11px;line-height:1;text-transform:none;letter-spacing:normal;font-weight:normal;cursor:help}
+.help:focus-visible{outline:2px solid var(--cool);outline-offset:2px}
+.help>.help-tip{display:none;position:absolute;z-index:5;right:0;top:100%;width:240px;max-width:70vw;padding:10px 12px;border:1px solid var(--border);border-radius:8px;background:var(--header);color:var(--tx);box-shadow:0 4px 18px var(--shadow);font-size:13px;line-height:1.45;text-align:left}
+.help:hover>.help-tip,.help:focus-visible>.help-tip{display:block}

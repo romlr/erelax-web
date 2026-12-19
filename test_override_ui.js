@@ -62,15 +62,28 @@ function harness() {
       return {ok: true, json: async () => data};
     },
   });
-  vm.runInContext(`${script};globalThis.setup=setupOverride;globalThis.modeFor=modeFor;globalThis.modeClass=modeClass;globalThis.heatingFor=heatingFor;globalThis.dial=dial;globalThis.canResume=canResume;globalThis.scheduleReported=scheduleReported;globalThis.renderDashboard=render`, context);
+  vm.runInContext(`${script};globalThis.setup=setupOverride;globalThis.modeFor=modeFor;globalThis.modeClass=modeClass;globalThis.heatingFor=heatingFor;globalThis.dial=dial;globalThis.canResume=canResume;globalThis.scheduleReported=scheduleReported;globalThis.renderDashboard=render;globalThis.renderHelp=help`, context);
   context.setup(card, {_id: "d", system_mode: system, setpoint_hwb: {setpoint_activate: boost}, setpoint_default_duration: 120},
     {_id: "m", measured: {setpoint_temp: 20.5}, setpoint_away: {setpoint_activate: false}});
-  return {nodes, timers, writes, reads, main, mini, historyCalls, render: context.renderDashboard, modeFor: context.modeFor, modeClass: context.modeClass, heatingFor: context.heatingFor, dial: context.dial, canResume: context.canResume, scheduleReported: context.scheduleReported, setReported(value) { reported = value; },
+  return {nodes, timers, writes, reads, main, mini, historyCalls, render: context.renderDashboard, help: context.renderHelp, modeFor: context.modeFor, modeClass: context.modeClass, heatingFor: context.heatingFor, dial: context.dial, canResume: context.canResume, scheduleReported: context.scheduleReported, setReported(value) { reported = value; },
     holdNextRead() { let release; readGate = new Promise(resolve => { release = resolve; }); return release; },
     failNextRead() { failRead = true; },
     setOutcome(value) { outcome = value; }, setAway(value) { away = value; }, setManual(value) { manual = value; },
     setOutdoor(value) { outdoor = value; }, setSystem(value) { system = value; }, setBoost(value) { boost = value; }};
 }
+
+test("help tooltips use hover and keyboard focus rather than click toggles", () => {
+  const {help} = harness();
+  const first = help('mode "name"', "Details <here>");
+  const second = help("mode", "More");
+  assert.match(first, /tabindex="0" aria-label="About mode &quot;name&quot;"/);
+  assert.match(first, /aria-describedby="help-1".*role="tooltip" id="help-1".*Details &lt;here&gt;/);
+  assert.match(second, /aria-describedby="help-2"/);
+  assert.doesNotMatch(first, /<details|<summary/);
+  const css = fs.readFileSync("style.css", "utf8");
+  assert.match(css, /\.help:hover>\.help-tip,\.help:focus-visible>\.help-tip\{display:block\}/);
+  assert.doesNotMatch(css, /\.help\[open\]/);
+});
 
 test("dashboard retains the history chart without the program card", async () => {
   const h = harness();
