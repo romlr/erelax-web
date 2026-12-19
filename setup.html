@@ -2,13 +2,14 @@
 <meta charset="utf-8"><title>eRELAX setup</title>
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <link rel="stylesheet" href="/style.css">
+<script src="/theme.js"></script>
 <style>
 h2 .n{background:var(--acc);color:#111;border-radius:50%;display:inline-block;width:26px;height:26px;text-align:center;margin-right:8px}
 label{display:block;margin:12px 0 2px;font-weight:600}input{width:100%}
-.step{padding:8px 12px;border-radius:8px;margin:6px 0}.ok{background:#12382a}.ko{background:#3a1820}
-.tip{background:#3a3214;padding:8px 12px;border-radius:8px;font-size:14px}code{background:#0b1118;padding:1px 6px;border-radius:4px}
+.step{padding:8px 12px;border-radius:8px;margin:6px 0}.ok{background:var(--success-bg)}.ko{background:var(--error-bg)}
+.tip{background:var(--tip-bg);padding:8px 12px;border-radius:8px;font-size:14px}code{background:var(--card2);padding:1px 6px;border-radius:4px}
 </style>
-<header><b>🔥 Vaillant eRELAX</b><nav><a href="/">Dashboard</a><a href="/history">History</a><a class="on" href="/setup">Setup</a></nav></header>
+<header><b>🔥 Vaillant eRELAX</b><nav><a href="/">Dashboard</a><a href="/history">History</a><a href="/program">Program</a><a class="on" href="/setup">Setup</a><button id="theme-toggle" class="theme-toggle" type="button">☀ Light mode</button></nav></header>
 <main>
 <div class="card"><h2>How it works</h2>
 Your eRELAX never talks to your PC directly: it talks to the <b>Netatmo cloud</b> (Vaillant uses Netatmo's servers).

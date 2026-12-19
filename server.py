@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""Local read-only web UI for Vaillant eRELAX / vSMART (Netatmo backend). Stdlib only."""
-import json, os, sys, time, urllib.parse, urllib.request, urllib.error
+"""Local web UI for Vaillant eRELAX / vSMART (Netatmo backend). Stdlib only."""
+import json, math, os, sys, threading, time, urllib.parse, urllib.request, urllib.error
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -30,13 +30,16 @@ CFG["USER_PREFIX"] = CFG["USER_PREFIX"] or "vaillant"
 CFG["APP_VERSION"] = CFG["APP_VERSION"] or "1.4.4.0"
 _token = {}
 _cache = {}
+_override_lock = threading.Lock()
+THERMOSTAT_DATA = {"device_type": "NAVaillant", "data_amount": "app", "sync_device_id": "all"}
 
 
-def post(path, data, token=None):
-    headers = {"Content-Type": "application/x-www-form-urlencoded"}
+def post(path, data, token=None, *, json_body=False):
+    headers = {"Content-Type": "application/json" if json_body else "application/x-www-form-urlencoded"}
     if token:
         headers["Authorization"] = "Bearer " + token
-    req = urllib.request.Request(BASE + path, urllib.parse.urlencode(data).encode(), headers)
+    payload = json.dumps(data).encode() if json_body else urllib.parse.urlencode(data).encode()
+    req = urllib.request.Request(BASE + path, payload, headers)
     try:
         with urllib.request.urlopen(req, timeout=15) as r:
             return json.load(r)
@@ -103,7 +106,8 @@ def api(path, data, ttl=30):
             res = post(path, data, access_token())
         else:
             raise
-    _cache[key] = (time.time(), res)
+    if ttl > 0:
+        _cache[key] = (time.time(), res)
     return res
 
 
@@ -178,6 +182,8 @@ def run_tests():
 class H(BaseHTTPRequestHandler):
     def do_POST(self):
         try:
+            if self.path == "/api/override":
+                return self.set_override()
             n = int(self.headers.get("Content-Length") or 0)
             body = json.loads(self.rfile.read(n) or b"{}")
             if self.path == "/api/config":
@@ -188,6 +194,125 @@ class H(BaseHTTPRequestHandler):
             self.send(404, {"error": "not found"})
         except Exception as e:
             self.send(500, {"error": str(e)})
+
+    def set_override(self):
+        port = self.server.server_address[1]
+        host = self.headers.get("Host", "")
+        allowed_hosts = (f"127.0.0.1:{port}", f"localhost:{port}")
+        if (host not in allowed_hosts or self.headers.get("Origin") != f"http://{host}"
+                or self.headers.get("Sec-Fetch-Site", "same-origin") != "same-origin"):
+            return self.send(403, {"error": "Only this local web app can change the thermostat."})
+        if self.headers.get_content_type() != "application/json":
+            return self.send(415, {"error": "Expected JSON."})
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+            if length <= 0 or length > 4096:
+                raise ValueError("Invalid request size.")
+            body = json.loads(self.rfile.read(length))
+            if not isinstance(body, dict):
+                raise ValueError("Expected a JSON object.")
+            device_id, module_id = body.get("device_id"), body.get("module_id")
+            action = body.get("action", "set")
+            delta, expected = body.get("delta"), body.get("expected_target")
+            if not all(isinstance(value, str) and 0 < len(value) <= 128 for value in (device_id, module_id)):
+                raise ValueError("Invalid thermostat identifiers.")
+            if action not in ("set", "resume", "away", "away_resume", "winter", "summer",
+                              "frost", "boost_on", "boost_off"):
+                raise ValueError("Invalid thermostat action.")
+            if action == "set":
+                if type(delta) not in (int, float) or delta not in (-0.5, 0.5):
+                    raise ValueError("The adjustment must be 0.5°C.")
+                if type(expected) not in (int, float) or not math.isfinite(expected):
+                    raise ValueError("Current target temperature is unavailable.")
+                if "duration_minutes" in body and (type(body["duration_minutes"]) is not int or body["duration_minutes"] != 120):
+                    raise ValueError("Override duration is fixed at two hours.")
+        except (ValueError, json.JSONDecodeError) as e:
+            return self.send(400, {"error": str(e)})
+
+        write_attempted = False
+        try:
+            with _override_lock:
+                status = api("api/getthermostatsdata", THERMOSTAT_DATA, ttl=0)
+                if status.get("status") != "ok":
+                    raise RuntimeError("Could not verify the current thermostat data.")
+                matches = [(device, module) for device in status.get("body", {}).get("devices", [])
+                           if device.get("_id") == device_id for module in device.get("modules", [])
+                           if module.get("_id") == module_id]
+                if len(matches) != 1:
+                    return self.send(400, {"error": "Thermostat not found."})
+                device, module = matches[0]
+                if action == "set":
+                    current = (module.get("measured") or {}).get("setpoint_temp")
+                    if type(current) not in (int, float) or not math.isfinite(current) or abs(current - expected) > 0.001:
+                        return self.send(409, {"error": "The target has changed or is unavailable."})
+                    target = round(current + delta, 2)
+                    if not 5 <= target <= 30:
+                        return self.send(400, {"error": "Target must be between 5°C and 30°C."})
+                elif action == "resume":
+                    manual = (module.get("setpoint_manual") or {}).get("setpoint_activate")
+                    legacy_mode = (module.get("setpoint") or {}).get("setpoint_mode")
+                    away = (module.get("setpoint_away") or {}).get("setpoint_activate")
+                    if away is True or not (manual is True or (manual is None and legacy_mode == "manual")):
+                        return self.send(409, {"error": "No removable manual override is currently reported."})
+                elif action == "away_resume" and (module.get("setpoint_away") or {}).get("setpoint_activate") is not True:
+                    return self.send(409, {"error": "Away mode is not currently reported."})
+                elif action in ("boost_on", "boost_off"):
+                    boost = (device.get("setpoint_hwb") or {}).get("setpoint_activate")
+                    if type(boost) is not bool:
+                        return self.send(409, {"error": "Hot water boost is not reported by this boiler."})
+                    if boost == (action == "boost_on"):
+                        return self.send(409, {"error": "Hot water boost is already in that state."})
+                homes = api("api/homesdata", {"gateway_types": "NAVaillant"}, ttl=0)
+                if homes.get("status") != "ok":
+                    raise RuntimeError("Could not retrieve thermostat room data.")
+                matches = [(home.get("id"), room.get("id"))
+                           for home in homes.get("body", {}).get("homes", [])
+                           for room in home.get("rooms", [])
+                           if module_id in (room.get("module_ids") or [])
+                           and room.get("therm_relay") in (None, device_id)
+                           and home.get("id") and room.get("id")]
+                if len(matches) != 1:
+                    return self.send(409, {"error": "Could not uniquely match this thermostat to a room. No change was sent."})
+                home_id, room_id = matches[0]
+                if action in ("set", "resume"):
+                    room = {"id": room_id, "therm_setpoint_mode": "home"}
+                    if action == "set":
+                        endtime = int(time.time()) + 7200
+                        room.update(therm_setpoint_mode="manual", therm_setpoint_temperature=target,
+                                    therm_setpoint_end_time=endtime)
+                    path, payload = "api/setstate", {"home": {"id": home_id, "rooms": [room]}}
+                elif action in ("boost_on", "boost_off"):
+                    path = "syncapi/v1/setstate"
+                    payload = {"home": {"id": home_id, "modules": [
+                        {"id": device_id, "dhw_enabled": action == "boost_on"}]},
+                        "app_identifier": "app_thermostat_vaillant"}
+                else:
+                    path = "api/sethomedata"
+                    payload = {"home": {"id": home_id, "temperature_control_mode":
+                               "cooling" if action == "summer" else "heating"},
+                               "app_identifier": "app_thermostat_vaillant"}
+                    if action != "summer":
+                        payload["therm_mode"] = {"away": "away", "away_resume": "schedule",
+                                                 "winter": "schedule", "frost": "hg"}[action]
+                try:
+                    token = access_token()
+                    write_attempted = True
+                    result = post(path, payload, token, json_body=True)
+                except RuntimeError as e:
+                    if "HTTP 403" in str(e):
+                        return self.send(502, {"error": "Netatmo refused the command (HTTP 403). Check account permissions.", "uncertain": False})
+                    raise
+                finally:
+                    _cache.clear()
+                if result.get("status") != "ok":
+                    return self.send(502, {"error": "Netatmo did not confirm the command.",
+                                           "uncertain": result.get("status") != "error"})
+                if action == "set":
+                    return self.send(200, {"ok": True, "target": target, "endtime": endtime})
+                return self.send(200, {"ok": True, "action": action})
+        except Exception as e:
+            print(f"Thermostat override error: {e}", file=sys.stderr)
+            return self.send(502, {"error": "Could not confirm the command.", "uncertain": write_attempted})
 
     def send(self, code, body, ctype="application/json"):
         b = body if isinstance(body, bytes) else json.dumps(body).encode()
@@ -209,14 +334,20 @@ class H(BaseHTTPRequestHandler):
                 return self.send(200, {k: (bool(CFG[k]) if k in ("PASSWORD", "CLIENT_SECRET") else CFG[k])
                                        for k in FIELDS})
             if u.path == "/api/status":
-                return self.send(200, api("api/getthermostatsdata", {
-                    "device_type": "NAVaillant", "data_amount": "app", "sync_device_id": "all"}))
+                return self.send(200, api("api/getthermostatsdata", THERMOSTAT_DATA,
+                                          ttl=0 if q.get("fresh") == "1" else 30))
             if u.path == "/api/homes":
                 return self.send(200, api("api/homesdata", {"gateway_types": "NAVaillant"}))
             if u.path == "/style.css":
                 return self.send(200, (HERE / "style.css").read_bytes(), "text/css; charset=utf-8")
             if u.path == "/history.js":
                 return self.send(200, (HERE / "history.js").read_bytes(), "application/javascript; charset=utf-8")
+            if u.path == "/theme.js":
+                return self.send(200, (HERE / "theme.js").read_bytes(), "application/javascript; charset=utf-8")
+            if u.path == "/program.js":
+                return self.send(200, (HERE / "program.js").read_bytes(), "application/javascript; charset=utf-8")
+            if u.path == "/program":
+                return self.send(200, (HERE / "program.html").read_bytes(), "text/html; charset=utf-8")
             if u.path == "/history":
                 return self.send(200, (HERE / "history.html").read_bytes(), "text/html; charset=utf-8")
             if u.path == "/api/measure":

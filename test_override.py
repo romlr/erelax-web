@@ -1,0 +1,313 @@
+import http.client
+import json
+import threading
+import unittest
+from unittest.mock import MagicMock, patch
+
+import server
+
+
+class OverrideTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.httpd = server.ThreadingHTTPServer(("127.0.0.1", 0), server.H)
+        cls.thread = threading.Thread(target=cls.httpd.serve_forever)
+        cls.thread.start()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.httpd.shutdown()
+        cls.thread.join()
+        cls.httpd.server_close()
+
+    def setUp(self):
+        self.port = self.httpd.server_address[1]
+        self.host = f"127.0.0.1:{self.port}"
+        self.payload = {"device_id": "device", "module_id": "module", "delta": 0.5,
+                        "expected_target": 20.5}
+        self.status = {"status": "ok", "body": {"devices": [{"_id": "device", "modules": [
+            {"_id": "module", "measured": {"setpoint_temp": 20.5}}
+        ]}]}}
+        self.homes = {"status": "ok", "body": {"homes": [{"id": "home", "rooms": [
+            {"id": "room", "module_ids": ["module"], "therm_relay": "device"}
+        ]}]}}
+
+    def api_response(self, path, *args, **kwargs):
+        return self.status if path == "api/getthermostatsdata" else self.homes
+
+    def request(self, payload=None, origin=None, content_type="application/json", host=None):
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+        conn.request("POST", "/api/override", json.dumps(self.payload if payload is None else payload),
+                     {"Content-Type": content_type, "Origin": origin or f"http://{self.host}",
+                      "Host": host or self.host})
+        response = conn.getresponse()
+        result = response.status, json.loads(response.read())
+        conn.close()
+        return result
+
+    @patch.object(server, "api", return_value={"status": "ok", "body": {"devices": []}})
+    def test_explicit_status_refresh_bypasses_cache(self, api):
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+        conn.request("GET", "/api/status?fresh=1")
+        response = conn.getresponse()
+        self.assertEqual(response.status, 200)
+        response.read()
+        conn.close()
+        api.assert_called_once_with("api/getthermostatsdata", server.THERMOSTAT_DATA, ttl=0)
+
+    @patch.object(server, "access_token", return_value="token")
+    @patch.object(server, "post", return_value={"status": "ok"})
+    def test_uncached_request_does_not_replace_cached_response(self, post, token):
+        server._cache.clear()
+        key = ("api/getthermostatsdata", json.dumps(server.THERMOSTAT_DATA, sort_keys=True))
+        server._cache[key] = (1, {"status": "old"})
+        server.api("api/getthermostatsdata", server.THERMOSTAT_DATA, ttl=0)
+        self.assertEqual(server._cache[key][1]["status"], "old")
+        server._cache.clear()
+
+    @patch.object(server, "access_token", return_value="token")
+    @patch.object(server, "post", return_value={"status": "ok"})
+    @patch.object(server, "api")
+    @patch.object(server.time, "time", return_value=1000000)
+    def test_sends_manual_override_and_invalidates_cache(self, clock, api, post, token):
+        api.side_effect = self.api_response
+        server._cache["old"] = "value"
+        status, result = self.request()
+        self.assertEqual(status, 200)
+        self.assertEqual(result["target"], 21)
+        self.assertEqual(result["endtime"], 1007200)
+        post.assert_called_once_with("api/setstate", {"home": {
+            "id": "home", "rooms": [{"id": "room", "therm_setpoint_mode": "manual",
+                                      "therm_setpoint_temperature": 21, "therm_setpoint_end_time": 1007200}],
+        }}, "token", json_body=True)
+        self.assertFalse(server._cache)
+
+    @patch.object(server, "access_token", return_value="token")
+    @patch.object(server, "post", return_value={"status": "ok"})
+    @patch.object(server, "api")
+    def test_decreases_target_by_half_a_degree(self, api, post, token):
+        api.side_effect = self.api_response
+        code, result = self.request({**self.payload, "delta": -0.5})
+        self.assertEqual(code, 200)
+        self.assertEqual(result["target"], 20.0)
+        self.assertEqual(post.call_args.args[1]["home"]["rooms"][0]["therm_setpoint_temperature"], 20.0)
+
+    @patch.object(server, "post")
+    @patch.object(server, "api")
+    def test_rejects_stale_or_unknown_target_and_limits(self, api, post):
+        api.side_effect = self.api_response
+        for change, expected_code in [
+            ({"expected_target": 19}, 409), ({"module_id": "unknown"}, 400),
+            ({"delta": 1}, 400), ({"duration_minutes": 0}, 400),
+            ({"duration_minutes": 1441}, 400), ({"duration_minutes": 60}, 400),
+            ({"expected_target": None}, 400), ({"action": "invalid"}, 400),
+        ]:
+            with self.subTest(change=change):
+                self.assertEqual(self.request({**self.payload, **change})[0], expected_code)
+        self.status["body"]["devices"][0]["modules"][0]["measured"]["setpoint_temp"] = 30
+        self.assertEqual(self.request({**self.payload, "expected_target": 30})[0], 400)
+        self.status["body"]["devices"][0]["modules"][0]["measured"]["setpoint_temp"] = 5
+        self.assertEqual(self.request({**self.payload, "expected_target": 5, "delta": -0.5})[0], 400)
+        post.assert_not_called()
+
+    @patch.object(server, "access_token", return_value="token")
+    @patch.object(server, "post", return_value={"status": "ok"})
+    @patch.object(server, "api")
+    def test_return_to_schedule_sends_room_home_mode(self, api, post, token):
+        api.side_effect = self.api_response
+        self.status["body"]["devices"][0]["modules"][0]["setpoint_manual"] = {"setpoint_activate": True}
+        code, result = self.request({"action": "resume", "device_id": "device", "module_id": "module"})
+        self.assertEqual(code, 200)
+        self.assertEqual(result["action"], "resume")
+        post.assert_called_once_with("api/setstate", {"home": {
+            "id": "home", "rooms": [{"id": "room", "therm_setpoint_mode": "home"}],
+        }}, "token", json_body=True)
+
+    @patch.object(server, "access_token", return_value="token")
+    @patch.object(server, "post", return_value={"status": "ok"})
+    @patch.object(server, "api")
+    def test_home_mode_commands(self, api, post, token):
+        api.side_effect = self.api_response
+        self.status["body"]["devices"][0]["modules"][0]["setpoint_away"] = {"setpoint_activate": True}
+        for action, control, mode in [
+            ("away", "heating", "away"), ("away_resume", "heating", "schedule"),
+            ("winter", "heating", "schedule"), ("summer", "cooling", None),
+            ("frost", "heating", "hg"),
+        ]:
+            with self.subTest(action=action):
+                post.reset_mock()
+                code, result = self.request({"action": action, "device_id": "device", "module_id": "module"})
+                self.assertEqual(code, 200)
+                self.assertEqual(result["action"], action)
+                payload = {"home": {"id": "home", "temperature_control_mode": control},
+                           "app_identifier": "app_thermostat_vaillant"}
+                if mode is not None:
+                    payload["therm_mode"] = mode
+                post.assert_called_once_with("api/sethomedata", payload, "token", json_body=True)
+
+    @patch.object(server, "access_token", return_value="token")
+    @patch.object(server, "post", return_value={"status": "ok"})
+    @patch.object(server, "api")
+    def test_hot_water_boost_requires_reported_state(self, api, post, token):
+        api.side_effect = self.api_response
+        device = self.status["body"]["devices"][0]
+        payload = {"action": "boost_on", "device_id": "device", "module_id": "module"}
+        self.assertEqual(self.request(payload)[0], 409)
+        post.assert_not_called()
+        device["setpoint_hwb"] = {"setpoint_activate": False}
+        self.assertEqual(self.request(payload)[0], 200)
+        post.assert_called_once_with("syncapi/v1/setstate", {
+            "home": {"id": "home", "modules": [{"id": "device", "dhw_enabled": True}]},
+            "app_identifier": "app_thermostat_vaillant",
+        }, "token", json_body=True)
+        post.reset_mock()
+        device["setpoint_hwb"]["setpoint_activate"] = True
+        self.assertEqual(self.request(payload)[0], 409)
+        post.assert_not_called()
+        self.assertEqual(self.request({**payload, "action": "boost_off"})[0], 200)
+        self.assertFalse(post.call_args.args[1]["home"]["modules"][0]["dhw_enabled"])
+
+    @patch.object(server, "post")
+    @patch.object(server, "api")
+    def test_home_commands_do_not_guess_away_or_home(self, api, post):
+        api.side_effect = self.api_response
+        payload = {"action": "away_resume", "device_id": "device", "module_id": "module"}
+        self.assertEqual(self.request(payload)[0], 409)
+        self.status["body"]["devices"][0]["modules"][0]["setpoint_away"] = {"setpoint_activate": True}
+        self.homes["body"]["homes"].append({"id": "other", "rooms": [
+            {"id": "other-room", "module_ids": ["module"], "therm_relay": "device"}
+        ]})
+        self.assertEqual(self.request(payload)[0], 409)
+        post.assert_not_called()
+
+    @patch.object(server, "access_token", return_value="token")
+    @patch.object(server, "post", side_effect=TimeoutError("timeout"))
+    @patch.object(server, "api")
+    def test_home_mode_timeout_is_uncertain_and_never_retried(self, api, post, token):
+        api.side_effect = self.api_response
+        code, result = self.request({"action": "frost", "device_id": "device", "module_id": "module"})
+        self.assertEqual(code, 502)
+        self.assertTrue(result["uncertain"])
+        post.assert_called_once()
+
+    @patch.object(server, "post")
+    @patch.object(server, "api")
+    def test_return_to_schedule_requires_manual_without_away(self, api, post):
+        api.side_effect = self.api_response
+        module = self.status["body"]["devices"][0]["modules"][0]
+        payload = {"action": "resume", "device_id": "device", "module_id": "module"}
+        self.assertEqual(self.request(payload)[0], 409)
+        module["setpoint_manual"] = {"setpoint_activate": False}
+        self.assertEqual(self.request(payload)[0], 409)
+        module["setpoint_manual"]["setpoint_activate"] = True
+        module["setpoint_away"] = {"setpoint_activate": True}
+        self.assertEqual(self.request(payload)[0], 409)
+        post.assert_not_called()
+
+    @patch.object(server, "access_token", return_value="token")
+    @patch.object(server, "post", side_effect=TimeoutError("timeout"))
+    @patch.object(server, "api")
+    def test_uncertain_return_to_schedule_does_not_retry(self, api, post, token):
+        api.side_effect = self.api_response
+        self.status["body"]["devices"][0]["modules"][0]["setpoint_manual"] = {"setpoint_activate": True}
+        code, result = self.request({"action": "resume", "device_id": "device", "module_id": "module"})
+        self.assertEqual(code, 502)
+        self.assertTrue(result["uncertain"])
+        post.assert_called_once()
+
+    @patch.object(server, "post")
+    @patch.object(server, "api")
+    def test_rejects_cross_origin_and_non_json(self, api, post):
+        self.assertEqual(self.request(origin="https://attacker.example")[0], 403)
+        self.assertEqual(self.request(host=f"attacker.example:{self.port}")[0], 403)
+        self.assertEqual(self.request(content_type="text/plain")[0], 415)
+        api.assert_not_called()
+        post.assert_not_called()
+
+    @patch.object(server, "access_token", return_value="token")
+    @patch.object(server, "post", side_effect=TimeoutError("timeout"))
+    @patch.object(server, "api")
+    def test_timeout_does_not_retry_or_claim_success(self, api, post, token):
+        api.side_effect = self.api_response
+        server._cache["old"] = "value"
+        status, result = self.request()
+        self.assertEqual(status, 502)
+        self.assertTrue(result["uncertain"])
+        post.assert_called_once()
+        self.assertFalse(server._cache)
+
+    @patch.object(server, "access_token", return_value="token")
+    @patch.object(server, "post", return_value={"status": "error"})
+    @patch.object(server, "api")
+    def test_api_error_is_not_success(self, api, post, token):
+        api.side_effect = self.api_response
+        code, result = self.request()
+        self.assertEqual(code, 502)
+        self.assertFalse(result["uncertain"])
+
+    @patch.object(server, "access_token", side_effect=RuntimeError("token unavailable"))
+    @patch.object(server, "post")
+    @patch.object(server, "api")
+    def test_auth_failure_before_write_is_not_uncertain(self, api, post, token):
+        api.side_effect = self.api_response
+        code, result = self.request()
+        self.assertEqual(code, 502)
+        self.assertFalse(result["uncertain"])
+        post.assert_not_called()
+
+    @patch.object(server, "access_token", return_value="token")
+    @patch.object(server, "post", return_value={})
+    @patch.object(server, "api")
+    def test_unexpected_api_response_is_uncertain(self, api, post, token):
+        api.side_effect = self.api_response
+        code, result = self.request()
+        self.assertEqual(code, 502)
+        self.assertTrue(result["uncertain"])
+
+    @patch.object(server, "post")
+    @patch.object(server, "api")
+    def test_missing_ambiguous_or_mismatched_room_never_writes(self, api, post):
+        api.side_effect = self.api_response
+        rooms = self.homes["body"]["homes"][0]["rooms"]
+        rooms[0]["therm_relay"] = "other-device"
+        self.assertEqual(self.request()[0], 409)
+        rooms[0]["therm_relay"] = "device"
+        rooms.append(dict(rooms[0], id="other-room"))
+        self.assertEqual(self.request()[0], 409)
+        rooms.clear()
+        self.assertEqual(self.request()[0], 409)
+        post.assert_not_called()
+
+    @patch.object(server, "access_token", return_value="token")
+    @patch.object(server, "post", side_effect=RuntimeError("api/setstate: HTTP 403"))
+    @patch.object(server, "api")
+    def test_forbidden_reports_reason_without_retry(self, api, post, token):
+        api.side_effect = self.api_response
+        code, result = self.request()
+        self.assertEqual(code, 502)
+        self.assertIn("HTTP 403", result["error"])
+        self.assertFalse(result["uncertain"])
+        post.assert_called_once()
+
+    @patch.object(server, "post")
+    @patch.object(server, "api", side_effect=RuntimeError("status unavailable"))
+    def test_preflight_failure_reports_no_write(self, api, post):
+        code, result = self.request()
+        self.assertEqual(code, 502)
+        self.assertFalse(result["uncertain"])
+        post.assert_not_called()
+
+    @patch("server.urllib.request.urlopen")
+    def test_room_command_uses_json_body(self, urlopen):
+        response = MagicMock()
+        response.read.return_value = b'{"status":"ok"}'
+        urlopen.return_value.__enter__.return_value = response
+        payload = {"home": {"id": "home", "rooms": [{"id": "room"}]}}
+        self.assertEqual(server.post("api/setstate", payload, "token", json_body=True)["status"], "ok")
+        request = urlopen.call_args.args[0]
+        self.assertEqual(request.get_header("Content-type"), "application/json")
+        self.assertEqual(json.loads(request.data), payload)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,71 @@
+<!doctype html>
+<meta charset="utf-8"><title>eRELAX heating program</title>
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<link rel="stylesheet" href="/style.css">
+<script src="/theme.js"></script>
+<header><b>🔥 Vaillant eRELAX</b><nav><a href="/">Dashboard</a><a href="/history">History</a><a class="on" href="/program">Program</a><a href="/setup">Setup</a><button id="theme-toggle" class="theme-toggle" type="button">☀ Light mode</button></nav></header>
+<main>
+  <div class="card">
+    <h2>Heating program</h2>
+    <p>Preview your weekly schedule. Selecting a program here does not change your heating; ★ marks the active program.</p>
+    <div style="display:flex;gap:12px;flex-wrap:wrap;align-items:center">
+      <label for="device">Thermostat</label><select id="device"></select>
+      <label for="program">Program</label><select id="program"></select>
+    </div>
+    <p id="message" class="k" role="status">Loading…</p>
+  </div>
+  <div class="card"><h3>Weekly overview</h3><div id="week"></div></div>
+  <div class="card"><h3>Schedule details</h3><div id="details" style="overflow-x:auto"></div></div>
+</main>
+<script src="/program.js"></script>
+<script>
+const $ = id => document.getElementById(id);
+const params = new URLSearchParams(location.search);
+let devices = [];
+
+function showProgram() {
+  const module = devices[Number($("device").value)];
+  const program = module?.programs[Number($("program").value)];
+  $("message").textContent = program ? (program.selected ? "Active program" : "Preview only — not the active program") : "No program available for this thermostat.";
+  $("week").innerHTML = program ? Programs.week(program) : "No program available.";
+  $("details").innerHTML = program ? Programs.table(program) : "";
+}
+
+function showDevice() {
+  const module = devices[Number($("device").value)];
+  $("program").replaceChildren();
+  for (const [index, program] of (module?.programs || []).entries()) {
+    const option = new Option(`${program.name || program.program_id || "Program"}${program.selected ? " ★ active" : ""}`, index);
+    option.selected = !!program.selected;
+    $("program").add(option);
+  }
+  $("program").disabled = !$("program").options.length;
+  showProgram();
+}
+
+async function init() {
+  try {
+    const response = await fetch("/api/status");
+    const result = await response.json();
+    if (!response.ok || result.status === "error") throw new Error(result.error?.message || result.error || "Could not load thermostat data.");
+    for (const device of result.body?.devices || []) {
+      for (const module of device.modules || []) devices.push({deviceId: device._id, moduleId: module._id, name: module.module_name || module._id, programs: module.therm_program_list || []});
+    }
+    if (!devices.length) throw new Error("No thermostat found.");
+    devices.forEach((module, index) => {
+      const option = new Option(module.name, index);
+      option.selected = module.deviceId === params.get("device_id") && module.moduleId === params.get("module_id");
+      $("device").add(option);
+    });
+    showDevice();
+  } catch (error) {
+    $("message").textContent = error.message || String(error);
+    $("message").style.color = "var(--bad)";
+    $("device").disabled = true;
+    $("program").disabled = true;
+  }
+}
+$("device").addEventListener("change", showDevice);
+$("program").addEventListener("change", showProgram);
+init();
+</script>

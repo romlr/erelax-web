@@ -2,79 +2,310 @@
 <meta charset="utf-8"><title>eRELAX</title>
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <link rel="stylesheet" href="/style.css">
-<header><b>🔥 Vaillant eRELAX</b><nav><a class="on" href="/">Dashboard</a><a href="/history">History</a><a href="/setup">Setup</a><span id="upd" class="k" style="margin-left:18px"></span></nav></header>
+<script src="/theme.js"></script>
+<header><b>🔥 Vaillant eRELAX</b><nav><a class="on" href="/">Dashboard</a><a href="/history">History</a><a href="/program">Program</a><a href="/setup">Setup</a><span id="upd" class="k"></span><button id="theme-toggle" class="theme-toggle" type="button">☀ Light mode</button></nav></header>
 <main id="m"><div class="card">Loading…</div></main>
 <script src="/history.js"></script>
 <script>
-const DAYS=["Mon","Tue","Wed","Thu","Fri","Sat","Sun"];
-const j=u=>fetch(u).then(async r=>{const d=await r.json();if(!r.ok)throw d.error;return d});
+const j=u=>fetch(u,{cache:"no-store"}).then(async r=>{const d=await r.json();if(!r.ok)throw d.error;return d});
 const t=v=>v==null?"–":(+v).toFixed(1)+"°C";
 const esc=s=>String(s??"").replace(/[&<>]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;"}[c]));
-const hm=m=>String(Math.floor(m/60)%24).padStart(2,"0")+":"+String(m%60).padStart(2,"0");
-const col=v=>{const x=Math.max(0,Math.min(1,((+v)-10)/14));return `hsl(${210-x*190},75%,48%)`};
+const help=(label,text)=>`<details class="help"><summary aria-label="About ${esc(label)}">?</summary><span>${esc(text)}</span></details>`;
+function modeFor(module) {
+  const manual = module.setpoint_manual?.setpoint_activate;
+  const away = module.setpoint_away?.setpoint_activate;
+  if (manual === true && away === true) return "Manual / Away";
+  if (away === true) return "Away";
+  if (manual === true) return "Manual override";
+  if (module.setpoint?.setpoint_mode === "home" || module.setpoint?.setpoint_mode === "schedule") return "Schedule";
+  if (module.setpoint?.setpoint_mode) return module.setpoint.setpoint_mode;
+  if (manual === false && away === false) return "Schedule";
+  return "–";
+}
+function modeClass(module) {
+  const mode = modeFor(module).toLowerCase();
+  if (mode === "manual / away") return "mode-mixed";
+  if (mode === "manual" || mode === "manual override") return "mode-manual";
+  if (mode === "away") return "mode-away";
+  return "";
+}
+function canResume(module) {
+  const manual = module.setpoint_manual?.setpoint_activate;
+  return module.setpoint_away?.setpoint_activate !== true &&
+    (manual === true || (manual == null && module.setpoint?.setpoint_mode === "manual"));
+}
+function scheduleReported(module) {
+  const manual = module.setpoint_manual?.setpoint_activate;
+  const away = module.setpoint_away?.setpoint_activate;
+  const mode = module.setpoint?.setpoint_mode;
+  return (manual === false && away === false) ||
+    (manual !== true && away !== true && (mode === "home" || mode === "schedule"));
+}
+function heatingFor(module) {
+  if (typeof module.boiler_status === "boolean") return module.boiler_status;
+  if (module.therm_relay_cmd === true || module.therm_relay_cmd === 1) return true;
+  if (module.therm_relay_cmd === false || module.therm_relay_cmd === 0) return false;
+  return null;
+}
+const heatingLabel = heating => heating === true ? "🔥 Heating" : heating === false ? "Idle" : "Status unavailable";
+const outdoorFor = device => device.outdoor_temperature?.te ?? device.outdoor_temperature?.temperature;
+function actionReported(action, module, device) {
+  if (action === "away") return module.setpoint_away?.setpoint_activate === true;
+  if (action === "away_resume" || action === "resume") return scheduleReported(module);
+  if (action === "winter") return device.system_mode === "winter" && scheduleReported(module);
+  if (action === "summer") return device.system_mode === "summer";
+  if (action === "frost") return device.system_mode === "frostguard";
+  if (action === "boost_on" || action === "boost_off")
+    return device.setpoint_hwb?.setpoint_activate === (action === "boost_on");
+  return false;
+}
+let applyingOverride = false;
+let awaitingConfirmation = false;
+let dashboardRevision = 0;
+const scheduleSyncs = new Set();
+function setupOverride(card, device, module) {
+  const controls = card.querySelector(".override");
+  const minus = controls.querySelector(".minus"), plus = controls.querySelector(".plus");
+  const message = controls.querySelector(".override-message"), resume = card.querySelector(".resume-schedule");
+  const actions = Object.fromEntries(["away", "away_resume", "winter", "summer", "frost", "boost"]
+    .map(name => [name, card.querySelector(`.action-${name}`)]));
+  let currentModule = module;
+  let currentDevice = device;
+  let target = module.measured?.setpoint_temp;
+  let pendingAction = null, pendingTarget = null, pendingEndtime = null, pendingMode = null, failureMessage = "";
+  let scheduleSyncGeneration = 0;
+  const available = typeof target === "number" && Number.isFinite(target);
+  function updateButtons() {
+    minus.disabled = !Number.isFinite(target) || target - 0.5 < 5 || target - 0.5 > 30 || applyingOverride || awaitingConfirmation;
+    plus.disabled = !Number.isFinite(target) || target + 0.5 < 5 || target + 0.5 > 30 || applyingOverride || awaitingConfirmation;
+    resume.hidden = !canResume(currentModule);
+    resume.disabled = applyingOverride || awaitingConfirmation;
+    const busy = applyingOverride || awaitingConfirmation;
+    const away = currentModule.setpoint_away?.setpoint_activate;
+    actions.away.hidden = away === true;
+    actions.away_resume.hidden = away !== true;
+    actions.away.disabled = busy || typeof away !== "boolean" || away;
+    actions.away_resume.disabled = busy || away !== true;
+    for (const [name, mode] of [["winter", "winter"], ["summer", "summer"], ["frost", "frostguard"]])
+      actions[name].disabled = busy || (currentDevice.system_mode === mode && !(name === "winter" && away === true));
+    const boost = currentDevice.setpoint_hwb?.setpoint_activate;
+    actions.boost.textContent = boost === true ? "Stop hot water boost" : "Hot water boost";
+    actions.boost.disabled = busy || typeof boost !== "boolean";
+  }
+  if (!available) message.textContent = "Current target unavailable; adjustment disabled.";
+  updateButtons();
+  const delays = [2000, 4000, 8000, 12000, 16000, 30000, 60000];
+  function applyReportedStatus(reportedModule, reportedDevice) {
+    currentModule = reportedModule;
+    currentDevice = reportedDevice;
+    target = reportedModule.measured?.setpoint_temp;
+    const heating = heatingFor(reportedModule);
+    card.querySelector(".dial").innerHTML = dial(reportedModule.measured?.temperature, target, heating, outdoorFor(reportedDevice));
+    card.querySelector(".heating-label").textContent = heatingLabel(heating);
+    card.querySelector(".heating-chip").classList.toggle("on-heat", heating === true);
+    card.querySelector(".mode-value").textContent = modeFor(reportedModule);
+    card.querySelector(".system-value").textContent = reportedDevice.system_mode || reportedModule.therm_system_mode || "–";
+    const modeChip = card.querySelector(".mode-chip"), mode = modeClass(reportedModule);
+    for (const name of ["mode-manual", "mode-away", "mode-mixed"]) modeChip.classList.toggle(name, name === mode);
+    updateButtons();
+  }
+  async function syncScheduledTarget(attempt, generation) {
+    if (generation !== scheduleSyncGeneration) return;
+    if (card.isConnected === false) {
+      scheduleSyncs.delete(card);
+      return;
+    }
+    try {
+      const status = await j("/api/status?fresh=1");
+      if (generation !== scheduleSyncGeneration) return;
+      if (card.isConnected === false) {
+        scheduleSyncs.delete(card);
+        return;
+      }
+      if (status.status !== "ok") throw new Error("Status unavailable.");
+      const matches = (status.body?.devices || []).filter(d => d._id === device._id)
+        .flatMap(d => (d.modules || []).filter(m => m._id === module._id).map(m => ({device:d, module:m})));
+      if (matches.length !== 1 || !Number.isFinite(matches[0].module.measured?.setpoint_temp)) throw new Error("Target unavailable.");
+      applyReportedStatus(matches[0].module, matches[0].device);
+      if (!scheduleReported(matches[0].module)) {
+        message.textContent = `Thermostat reports ${modeFor(matches[0].module)} mode.`;
+        scheduleSyncs.delete(card);
+        return;
+      }
+      message.textContent = `Thermostat reports schedule mode; target ${target.toFixed(1)}°C.`;
+    } catch (error) {
+      if (generation !== scheduleSyncGeneration) return;
+      if (card.isConnected === false) {
+        scheduleSyncs.delete(card);
+        return;
+      }
+      message.textContent = attempt + 1 < delays.length ?
+        "Could not refresh the scheduled target; checking again automatically." :
+        "Could not refresh the scheduled target; the dashboard will check again later.";
+    }
+    if (generation === scheduleSyncGeneration && attempt + 1 < delays.length)
+      setTimeout(() => syncScheduledTarget(attempt + 1, generation), delays[attempt + 1]);
+    else scheduleSyncs.delete(card);
+  }
+  async function checkStatus(attempt) {
+    if (pendingAction === null) return;
+    try {
+      const status = await j("/api/status?fresh=1");
+      if (status.status !== "ok") throw new Error("Status unavailable.");
+      const matches = (status.body?.devices || []).filter(d => d._id === device._id)
+        .flatMap(d => (d.modules || []).filter(m => m._id === module._id).map(m => ({device:d, module:m})));
+      const reported = matches.length === 1 ? matches[0].module.measured?.setpoint_temp : null;
+      const confirmed = matches.length === 1 && (pendingMode === "resync" ||
+        (pendingAction === "set" ?
+          typeof reported === "number" && Number.isFinite(reported) && Math.abs(reported - pendingTarget) < 0.001 :
+          actionReported(pendingAction, matches[0].module, matches[0].device)));
+      if (confirmed) {
+        const syncSchedule = pendingMode === "confirm" && ["resume", "away_resume", "winter"].includes(pendingAction);
+        applyReportedStatus(matches[0].module, matches[0].device);
+        if (pendingMode === "resync") {
+          message.textContent = Number.isFinite(target) ?
+            `${failureMessage} Thermostat reports ${target.toFixed(1)}°C.` : `${failureMessage} Thermostat status updated.`;
+        } else if (syncSchedule) {
+          message.textContent = "Thermostat reports schedule mode. Updating the target automatically.";
+        } else if (pendingAction === "set") {
+          const end = pendingEndtime == null ? "The override duration could not be confirmed." :
+            `Override requested until ${new Date(pendingEndtime * 1000).toLocaleTimeString([], {hour:"2-digit",minute:"2-digit"})}.`;
+          message.textContent = `Thermostat reports ${target.toFixed(1)}°C. ${end}`;
+        } else {
+          message.textContent = "Thermostat reports the requested mode.";
+        }
+        pendingAction = null;
+        awaitingConfirmation = false;
+        updateButtons();
+        if (syncSchedule) {
+          const generation = ++scheduleSyncGeneration;
+          scheduleSyncs.add(card);
+          setTimeout(() => syncScheduledTarget(0, generation), delays[0]);
+        }
+        return;
+      }
+      message.textContent = pendingMode === "resync" ? `${failureMessage} Waiting for current thermostat status.` :
+        pendingAction === "set" ?
+          `Waiting for the thermostat to report ${pendingTarget.toFixed(1)}°C. Checking automatically; please don't send the command again.` :
+        ["resume", "away_resume"].includes(pendingAction) ?
+          "Waiting for the thermostat to report schedule mode. Checking automatically." :
+          "Waiting for the thermostat to report the requested mode. Checking automatically.";
+    } catch (error) {
+      message.textContent = "Could not check the thermostat yet. Retrying automatically; please don't send the command again.";
+    }
+    if (pendingAction !== null) setTimeout(() => checkStatus(attempt + 1), delays[Math.min(attempt + 1, delays.length - 1)]);
+  }
+  async function change(action, delta = 0) {
+    if (applyingOverride || awaitingConfirmation ||
+        (action === "set" ? !Number.isFinite(target) :
+          action === "resume" ? !canResume(currentModule) :
+          actions[action.startsWith("boost_") ? "boost" : action]?.disabled !== false)) return;
+    scheduleSyncGeneration++;
+    dashboardRevision++;
+    scheduleSyncs.delete(card);
+    const next = action === "set" ? target + delta : null;
+    applyingOverride = true;
+    updateButtons();
+    message.textContent = action === "set" ? "Sending override…" : "Sending request…";
+    try {
+      const body = {action, device_id:device._id, module_id:module._id};
+      if (action === "set") Object.assign(body, {delta, expected_target:target});
+      const response = await fetch("/api/override", {
+        method:"POST", headers:{"Content-Type":"application/json"},
+        body:JSON.stringify(body)
+      });
+      const result = await response.json();
+      if (!response.ok || !result.ok) {
+        const error = new Error(result.error || "Override was not confirmed.");
+        error.definite = result.uncertain === false || (response.status >= 400 && response.status < 500);
+        throw error;
+      }
+      pendingAction = action;
+      pendingTarget = action === "set" ? result.target : null;
+      pendingEndtime = action === "set" ? result.endtime : null;
+      pendingMode = "confirm";
+      awaitingConfirmation = true;
+      message.textContent = action === "set" ?
+        `Request accepted. Waiting for the thermostat to report ${pendingTarget.toFixed(1)}°C; please don't send it again.` :
+        ["resume", "away_resume"].includes(action) ?
+          "Request accepted. Waiting for the thermostat to report schedule mode." :
+          "Request accepted. Waiting for the thermostat to report the requested mode.";
+      setTimeout(() => checkStatus(0), delays[0]);
+    } catch (error) {
+      pendingAction = action;
+      pendingTarget = next;
+      pendingEndtime = null;
+      pendingMode = error.definite ? "resync" : "confirm";
+      failureMessage = error.message || "Connection error.";
+      awaitingConfirmation = true;
+      message.textContent = `${failureMessage} Checking thermostat status automatically; please don't send the command again.`;
+      setTimeout(() => checkStatus(0), delays[0]);
+    } finally {
+      applyingOverride = false;
+      updateButtons();
+    }
+  }
+  minus.addEventListener("click", () => change("set", -0.5));
+  plus.addEventListener("click", () => change("set", 0.5));
+  resume.addEventListener("click", () => change("resume"));
+  for (const name of ["away", "away_resume", "winter", "summer", "frost"])
+    actions[name].addEventListener("click", () => change(name));
+  actions.boost.addEventListener("click", () => change(currentDevice.setpoint_hwb?.setpoint_activate ? "boost_off" : "boost_on"));
+}
 
-function dial(cur,target,heating){
+function dial(cur,target,heating,outdoor){
   const MIN=5,MAX=30,R=100,C=130,a0=135,sweep=270;
   const pt=(v,r=R)=>{const a=(a0+sweep*Math.max(0,Math.min(1,(v-MIN)/(MAX-MIN))))*Math.PI/180;return [C+r*Math.cos(a),C+r*Math.sin(a)]};
   const arc=(v1,v2,r=R)=>{const [x1,y1]=pt(v1,r),[x2,y2]=pt(v2,r);return `M${x1} ${y1} A${r} ${r} 0 ${(v2-v1)/(MAX-MIN)*sweep>180?1:0} 1 ${x2} ${y2}`};
-  const color=heating?"var(--acc)":"var(--cool)";
+  const color=heating===true?"var(--acc)":heating===false?"var(--cool)":"var(--mut)";
   const tp=target!=null?pt(target):null;
   return `<svg viewBox="0 0 260 260" width="100%">
-   <path d="${arc(MIN,MAX-.01)}" stroke="#2a3a4c" stroke-width="16" fill="none" stroke-linecap="round"/>
+   <path d="${arc(MIN,MAX-.01)}" stroke="var(--grid)" stroke-width="16" fill="none" stroke-linecap="round"/>
    ${cur!=null?`<path d="${arc(MIN,Math.max(MIN+.1,Math.min(cur,MAX-.01)))}" stroke="${color}" stroke-width="16" fill="none" stroke-linecap="round"/>`:""}
-   ${tp?`<circle cx="${tp[0]}" cy="${tp[1]}" r="9" fill="#fff" stroke="#0f1720" stroke-width="3"/>`:""}
-   <text x="130" y="128" text-anchor="middle" font-size="44" font-weight="600" fill="#e8eef5">${cur!=null?(+cur).toFixed(1):"–"}°</text>
-   <text x="130" y="154" text-anchor="middle" font-size="13" fill="#8a9bb0">TARGET ${target!=null?(+target).toFixed(1)+"°":"–"}</text>
-   <text x="130" y="182" text-anchor="middle" font-size="22">${heating?"🔥":"❄️"}</text></svg>`}
+   ${tp?`<circle cx="${tp[0]}" cy="${tp[1]}" r="9" fill="var(--marker)" stroke="var(--bg)" stroke-width="3"/>`:""}
+   <text x="130" y="128" text-anchor="middle" font-size="44" font-weight="600" fill="var(--tx)">${cur!=null?(+cur).toFixed(1):"–"}°</text>
+   <text x="130" y="154" text-anchor="middle" font-size="13" fill="var(--mut)">TARGET ${target!=null?(+target).toFixed(1)+"°":"–"}</text>
+   <text x="130" y="182" text-anchor="middle" font-size="22">${heating===true?"🔥":heating===false?"❄️":"–"}</text>
+   <text x="130" y="205" text-anchor="middle" font-size="12" fill="var(--mut)">OUTDOOR ${t(outdoor)}</text></svg>`}
 
-function week(p){
-  const zones=p.zones||[],tt=[...(p.timetable||[])].sort((a,b)=>a.m_offset-b.m_offset);
-  if(!tt.length)return "<span class='k'>No timetable</span>";
-  const zt=id=>(zones.find(z=>z.id==id)||{}).temp;
-  const used=new Map();let out="";
-  for(let d=0;d<7;d++){
-    const s=d*1440,e=s+1440,cur=tt.filter(x=>x.m_offset<=s).pop()||tt[tt.length-1];
-    const pts=[{o:s,id:cur.id},...tt.filter(x=>x.m_offset>s&&x.m_offset<e).map(x=>({o:x.m_offset,id:x.id}))];
-    const segs=pts.map((q,i)=>{const end=i+1<pts.length?pts[i+1].o:e,tmp=zt(q.id);used.set(q.id,tmp);
-      return `<i style="width:${(end-q.o)/14.4}%;background:${col(tmp)}" title="${hm(q.o%1440)} → ${hm(end%1440)} : ${t(tmp)}"></i>`}).join("");
-    out+=`<div>${DAYS[d]}</div><div><div class="bar">${segs}</div></div>`}
-  const leg=[...used].map(([id,tmp])=>{const z=zones.find(z=>z.id==id)||{};return `<span><i style="background:${col(tmp)}"></i>${esc(z.name||"Zone "+id)} ${t(tmp)}</span>`}).join("");
-  return `<div class="week">${out}<div></div><div class="hours"><span>00h</span><span>06h</span><span>12h</span><span>18h</span><span>24h</span></div></div><div class="legend">${leg}</div>`}
-
-async function render(){
+async function render(fresh = false){
   const m=document.getElementById("m");
+  const revision = dashboardRevision;
   try{
-    const s=await j("/api/status"),devs=(s.body&&s.body.devices)||[];
+    if (applyingOverride || awaitingConfirmation || scheduleSyncs.size) return;
+    const s=await j(fresh ? "/api/status?fresh=1" : "/api/status"),devs=(s.body&&s.body.devices)||[];
+    if (applyingOverride || awaitingConfirmation || scheduleSyncs.size || revision !== dashboardRevision) return;
     m.innerHTML="";
     for(const d of devs)for(const mod of d.modules||[]){
-      const me=mod.measured||{},sp=mod.setpoint||{},progs=mod.therm_program_list||[];
-      const heating=!!mod.therm_relay_cmd,out=d.outdoor_temperature&&d.outdoor_temperature.temperature;
+      const me=mod.measured||{};
+      const heating=heatingFor(mod),out=outdoorFor(d);
       const hl=`/history?device_id=${encodeURIComponent(d._id)}&module_id=${encodeURIComponent(mod._id)}`;
       const w=document.createElement("div");
-      w.innerHTML=`<div class="card"><div class="top"><div>${dial(me.temperature,me.setpoint_temp,heating)}</div><div>
+      w.innerHTML=`<div class="card thermostat-card"><div class="battery">Battery <b>${mod.battery_percent == null ? "–" : esc(mod.battery_percent)+"%"}</b> ${help("battery","The thermostat's reported battery percentage. A dash means no value was provided.")}</div><div class="top"><div><div class="dial">${dial(me.temperature,me.setpoint_temp,heating,out)}</div><div class="dial-help">Temperature dial ${help("temperature dial","The large number is the measured room temperature. The target is the requested temperature, also shown by the white marker. The coloured arc shows the measured temperature. Outdoor temperature is shown below the heating icon when available.")}</div>
+        <div class="override"><div class="override-controls"><button type="button" class="sec minus" aria-label="Decrease target by 0.5 degrees">−</button><button type="button" class="sec plus" aria-label="Increase target by 0.5 degrees">+</button></div><div class="override-message" role="status" aria-live="polite"></div></div></div><div>
         <h2 style="margin:0">${esc(mod.module_name||"Thermostat")}</h2>
-        <div class="k">${esc(d._id)} / ${esc(mod._id)}</div>
-        <div class="chips"><span class="chip ${heating?"on-heat":""}">${heating?"🔥 Heating":"Idle"}</span>
-          <span class="chip">Mode <b>${esc(sp.setpoint_mode||"–")}</b></span>
-          <span class="chip">System <b>${esc(mod.therm_system_mode||d.system_mode||"–")}</b></span></div>
-        <div class="stats" style="margin-top:16px">
-          <div class="stat"><div class="k">Outdoor</div><div class="v">${t(out)}</div></div>
-          <div class="stat"><div class="k">Battery</div><div class="v">${mod.battery_percent??"–"}%</div></div>
-          <div class="stat"><div class="k">Boiler cmd</div><div class="v">${mod.therm_relay_cmd??"–"}</div></div></div>
-        <p><a href="${hl}"><button>📈 View history</button></a></p></div></div></div>
-      <div class="card"><h3 style="margin-top:0">Heating program <select class="sel">${progs.map((p,i)=>`<option value="${i}" ${p.selected?"selected":""}>${esc(p.name||p.program_id)}${p.selected?" ★ active":""}</option>`).join("")}</select></h3><div class="prog"></div></div>
-      <div class="card"><h3 style="margin-top:0">Last 24 h <a href="${hl}" style="font-size:13px">full history →</a></h3><div class="mini k">loading…</div></div>
-      <details class="card"><summary>Raw JSON</summary><pre>${esc(JSON.stringify({device:{...d,modules:undefined},module:mod},null,1))}</pre></details>`;
+        <div class="k">${esc(d._id)} / ${esc(mod._id)} ${help("device identifiers","Identifiers for the gateway and thermostat module, in that order. They can help distinguish devices when troubleshooting.")}</div>
+        <div class="chips"><div class="chip heating-chip ${heating===true?"on-heat":""}"><span class="heating-label">${heatingLabel(heating)}</span> ${help("heating status","The boiler activity reported by the thermostat. Status unavailable means no usable value was reported.")}</div>
+          <div class="chip mode-chip ${modeClass(mod)}">Mode <b class="mode-value">${esc(modeFor(mod))}</b> ${help("mode","The thermostat's reported mode: schedule, away or a temporary manual override.")} <button type="button" class="sec resume-schedule" hidden>Return to schedule</button></div>
+          <div class="chip">System <b class="system-value">${esc(d.system_mode||mod.therm_system_mode||"–")}</b> ${help("system mode","The heating system's operating mode, such as winter, summer or frost protection, when reported by the device.")}</div></div>
+        <div class="mode-controls">
+          <div class="mode-note">Heating controls ${help("heating controls","Away and system modes apply to the whole home. Winter and End away return to the heating schedule. Hot water boost is available only if reported by your boiler. Away enables heating in away mode; Summer is hot water only.")}</div>
+          <button type="button" class="sec action-away">Away</button><button type="button" class="sec action-away_resume" hidden>End away</button>
+          <button type="button" class="sec action-winter">Winter</button><button type="button" class="sec action-summer">Summer</button>
+          <button type="button" class="sec action-frost">Frost protection</button><button type="button" class="sec action-boost">Hot water boost</button>
+        </div>
+        </div></div></div>
+      <div class="card"><h3 style="margin-top:0">Last 24 h ${help("last 24 hours","Temperature history over the last 24 hours. Blue is measured temperature; dashed orange is the target. Open full history to choose another period.")} <a href="${hl}" style="font-size:13px">full history →</a></h3><div class="mini k">loading…</div></div>
+      <details class="card"><summary>Raw JSON</summary><p class="k">The unprocessed device data returned by the service. It can contain identifiers; take care when sharing it.</p><pre>${esc(JSON.stringify({device:{...d,modules:undefined},module:mod},null,1))}</pre></details>`;
       const els=[...w.children];m.append(...els);
-      const sel=els[1].querySelector(".sel"),pd=els[1].querySelector(".prog"),mini=els[2].querySelector(".mini");
-      const show=()=>pd.innerHTML=progs.length?week(progs[sel.value]):"No program";
-      sel.onchange=show;show();
+      setupOverride(els[0],d,mod);
+      const mini=els[1].querySelector(".mini");
       const now=Math.floor(Date.now()/1000);
       Hist.load(d._id,mod._id,now-86400,now,"30min").then(p=>mini.innerHTML=Hist.chart(p,{h:200})).catch(e=>mini.textContent=e);
     }
     if(!devs.length)m.innerHTML='<div class="card">No device found.</div>';
     document.getElementById("upd").textContent="Updated "+new Date().toLocaleTimeString();
-  }catch(e){m.innerHTML=`<div class="card err">${esc(e)}<br><br><a href="/setup">→ Open the setup guide</a></div>`}
+  }catch(e){if(!applyingOverride && !awaitingConfirmation && !scheduleSyncs.size && revision === dashboardRevision)m.innerHTML=`<div class="card err">${esc(e)}<br><br><a href="/setup">→ Open the setup guide</a></div>`}
 }
 render();setInterval(render,300000);
 </script>

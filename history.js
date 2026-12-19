@@ -41,14 +41,14 @@ const Hist = {
     };
     let grid = "";
     for (let v = lo; v <= hi; v += Math.max(1, Math.round((hi - lo) / 6)))
-      grid += `<line x1="${L}" x2="${W - R}" y1="${y(v)}" y2="${y(v)}" stroke="#2a3a4c"/><text x="${L - 6}" y="${y(v) + 4}" text-anchor="end" font-size="11" fill="#8a9bb0">${v}°</text>`;
+      grid += `<line x1="${L}" x2="${W - R}" y1="${y(v)}" y2="${y(v)}" stroke="var(--grid)"/><text x="${L - 6}" y="${y(v) + 4}" text-anchor="end" font-size="11" fill="var(--mut)">${v}°</text>`;
     const span = t1 - t0, fmt = ts => new Date(ts * 1000).toLocaleString([], span > 3 * 86400 ? {day: "2-digit", month: "short", year: span > 300 * 86400 ? "2-digit" : undefined} : {weekday: "short", hour: "2-digit", minute: "2-digit"});
     let xl = "";
-    for (let i = 0; i <= 5; i++) { const ts = t0 + span * i / 5; xl += `<text x="${x(ts)}" y="${H - 6}" text-anchor="${i == 0 ? "start" : i == 5 ? "end" : "middle"}" font-size="11" fill="#8a9bb0">${fmt(ts)}</text>`; }
+    for (let i = 0; i <= 5; i++) { const ts = t0 + span * i / 5; xl += `<text x="${x(ts)}" y="${H - 6}" text-anchor="${i == 0 ? "start" : i == 5 ? "end" : "middle"}" font-size="11" fill="var(--mut)">${fmt(ts)}</text>`; }
     const tip = pts.map(p => `<circle cx="${x(p.t).toFixed(1)}" cy="${y(p.temp ?? p.sp).toFixed(1)}" r="5" fill="transparent"><title>${new Date(p.t * 1000).toLocaleString()}\nTemp ${p.temp ?? "–"}°C  Target ${p.sp ?? "–"}°C</title></circle>`).join("");
     return `<svg viewBox="0 0 ${W} ${H}" width="100%">${grid}${xl}
-      <path d="${line("sp")}" stroke="#ff8a3d" stroke-width="2" fill="none" stroke-dasharray="5 4"/>
-      <path d="${line("temp")}" stroke="#4db6ff" stroke-width="2.5" fill="none"/>${pts.length < 600 ? tip : ""}</svg>
-      <div class="legend"><span><i style="background:#4db6ff"></i>Measured</span><span><i style="background:#ff8a3d"></i>Target</span><span>${pts.length} points</span></div>`;
+      <path d="${line("sp")}" stroke="var(--acc)" stroke-width="2" fill="none" stroke-dasharray="5 4"/>
+      <path d="${line("temp")}" stroke="var(--cool)" stroke-width="2.5" fill="none"/>${pts.length < 600 ? tip : ""}</svg>
+      <div class="legend"><span><i style="background:var(--cool)"></i>Measured</span><span><i style="background:var(--acc)"></i>Target</span><span>${pts.length} points</span></div>`;
   },
 };
