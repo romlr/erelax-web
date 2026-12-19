@@ -14,15 +14,14 @@ label{display:block;margin:12px 0 2px;font-weight:600}input{width:100%}
 <main>
 <div class="card"><h2>How it works</h2>
 Your eRELAX never talks to your PC directly: it talks to the <b>Netatmo cloud</b> (Vaillant uses Netatmo's servers).
-This app logs in to that cloud with your Vaillant <b>email</b> and <b>password</b> (the ones from the vSMART / eRELAX app),
-(the app key is built in).
+This app logs in to that cloud with your Vaillant <b>email</b> and <b>password</b> (the ones from the vSMART / eRELAX app).
+The app credentials are built in.
 Credentials are stored on your computer in <code>.env</code> and sent to Netatmo when signing in. The web app listens on localhost only.</div>
 
 <div class="card"><h2><span class="n">1</span>Check your Vaillant account</h2>
-Open your Vaillant app (vSMART / eRELAX / multiMATIC) and make sure you can see your thermostat there.
-You will use the <b>same email and password</b> here. <b>No developer account is needed</b>:
-Netatmo refuses password logins from home-made developer apps (that gives the "HTTP 403 request is blocked" error),
-so this app identifies itself like the official Vaillant Android app instead.</div>
+Open your Vaillant app (vSMART / eRELAX) and make sure you can see your thermostat there.
+You will use the <b>same email and password</b> here. Normally <b>no developer account is needed</b>:
+Netatmo may refuse password logins from custom developer apps, so this app defaults to the Vaillant Android app credentials.</div>
 
 <div class="card"><h2><span class="n">2</span>Enter your credentials</h2>
 <label>Vaillant email</label><input id="USERNAME" autocomplete="off">
@@ -39,9 +38,9 @@ Click to test: fields → login → reading your thermostat.<br>
 <div id="res" role="status"></div></div>
 
 <div class="card"><h2>Troubleshooting</h2><ul>
-<li><b>HTTP 403 blocked</b>: you are using a custom Client ID. Clear the Advanced fields, Save, test again; also try without VPN.</li>
+<li><b>HTTP 403 blocked</b>: Netatmo or your network may have blocked the request. If you entered custom client credentials, clear the Advanced fields, Save and test again; also try without VPN.</li>
 <li><b>invalid_grant</b>: wrong email/password for the Vaillant account.</li>
-<li><b>No device returned</b>: thermostat not linked to this account, or it uses a newer Vaillant system (e.g. sensoAPP / myVAILLANT) that is not Netatmo-based.</li>
+<li><b>No device returned</b>: check that the thermostat is linked to this account. Newer Vaillant systems (e.g. sensoAPP / myVAILLANT) may not be compatible.</li>
 <li><b>429 / too many requests</b>: wait a few minutes; results are cached to avoid this.</li>
 <li>Still stuck? Copy the red message (not your secrets) and ask for help.</li></ul></div>
 </main>
