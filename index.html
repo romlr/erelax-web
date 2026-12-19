@@ -8,6 +8,7 @@
 <div id="connection" class="connection-warning" role="status" hidden></div>
 <main id="m"><div class="card">Loading…</div></main>
 <script src="/history.js"></script>
+<script src="/program.js"></script>
 <script>
 const j=u=>fetch(u,{cache:"no-store"}).then(async r=>{const d=await r.json();if(!r.ok)throw d.error;return d});
 const t=v=>v==null?"–":(+v).toFixed(1)+"°C";
@@ -41,6 +42,9 @@ function canResume(module) {
   return module.setpoint_away?.setpoint_activate !== true &&
     (manual === true || (manual == null && module.setpoint?.setpoint_mode === "manual"));
 }
+function hideScheduleLink(module) {
+  return ["manual", "manual override", "manual / away"].includes(modeFor(module).toLowerCase());
+}
 function scheduleReported(module) {
   const manual = module.setpoint_manual?.setpoint_activate;
   const away = module.setpoint_away?.setpoint_activate;
@@ -64,6 +68,31 @@ function deviceConnection(module) {
   const date = typeof seen === "number" && seen > 0 ? new Date(seen * 1000) : null;
   return state + (date && Number.isFinite(date.getTime()) ? ` · Last seen ${date.toLocaleString()}` : "");
 }
+function todayScheduleData(device, module) {
+  const now = new Date(), timezone = device.place?.timezone;
+  const local = Programs.dayFor(timezone, now);
+  const mode = modeFor(module).toLowerCase();
+  if (mode === "manual override" || mode === "manual") {
+    const end = module.setpoint_manual?.setpoint_endtime ??
+      (module.setpoint?.setpoint_mode === "manual" ? module.setpoint.setpoint_endtime : null);
+    const date = typeof end === "number" && Number.isFinite(end) && end * 1000 > now.getTime() ? new Date(end * 1000) : null;
+    if (!date || !Number.isFinite(date.getTime())) return {visible:true, label:"Up to –", title:"Manual override end time is not available or has passed."};
+    const zone = local.timezone ? {timeZone:local.timezone} : {};
+    const time = new Intl.DateTimeFormat("en-GB", {...zone, hour:"2-digit", minute:"2-digit", hourCycle:"h23"}).format(date);
+    const calendar = new Intl.DateTimeFormat("en-GB", {...zone, year:"numeric", month:"2-digit", day:"2-digit"});
+    const day = calendar.format(now) === calendar.format(date) ? "" :
+      ` (${new Intl.DateTimeFormat("en-GB", {...zone, ...(date - now < 6 * 86400000 ? {weekday:"short"} : {day:"numeric", month:"short", year:"numeric"})}).format(date)})`;
+    return {visible:true, label:`Up to ${time}${day}`, title:`Reported manual override end time${local.timezone ? "" : " (computer's local time)"}.`};
+  }
+  if (mode !== "schedule" || ["summer", "frostguard"].includes(device.system_mode || module.therm_system_mode))
+    return {visible:false, label:"", title:""};
+  const active = Array.isArray(module.therm_program_list) ?
+    module.therm_program_list.filter(program => program?.selected === true) : [];
+  const next = active.length === 1 ? Programs.nextChange(active[0], timezone, now) : null;
+  const label = next ? `Up to ${next.time}${next.daysAway ? ` (${Programs.dayName(next.day).slice(0, 3)})` : ""}` : "Up to –";
+  const title = `${next ? "Next scheduled target change" : "No upcoming scheduled target change available"}${local.timezone ? "" : " (computer's local time)"}; overrides and system modes may affect heating.`;
+  return {visible:true, label, title};
+}
 function statusReceived(status) {
   const date = typeof status.time_server === "number" ? new Date(status.time_server * 1000) : null;
   const source = date && Number.isFinite(date.getTime()) ? ` · Service data ${date.toLocaleString()}` : "";
@@ -84,6 +113,10 @@ let applyingOverride = false;
 let awaitingConfirmation = false;
 let dashboardRevision = 0;
 const scheduleSyncs = new Set();
+const scheduleClocks = new Set();
+function refreshScheduleClocks() {
+  for (const refresh of scheduleClocks) refresh();
+}
 function setupOverride(card, device, module) {
   const controls = card.querySelector(".override");
   const minus = controls.querySelector(".minus"), plus = controls.querySelector(".plus");
@@ -97,6 +130,19 @@ function setupOverride(card, device, module) {
   let target = module.measured?.setpoint_temp;
   let pendingAction = null, pendingTarget = null, pendingEndtime = null, pendingMode = null, failureMessage = "";
   let scheduleSyncGeneration = 0;
+  function refreshSchedule() {
+    if (card.isConnected === false) {
+      scheduleClocks.delete(refreshSchedule);
+      return;
+    }
+    const {visible, label, title} = todayScheduleData(currentDevice, currentModule);
+    const labelElement = card.querySelector(".today-label");
+    card.querySelector(".mode-until").hidden = !visible;
+    labelElement.textContent = label;
+    labelElement.title = title;
+    card.querySelector(".schedule-link").hidden = hideScheduleLink(currentModule);
+  }
+  scheduleClocks.add(refreshSchedule);
   const available = typeof target === "number" && Number.isFinite(target);
   function showMessage(text, state = "pending") {
     message.textContent = text;
@@ -139,6 +185,7 @@ function setupOverride(card, device, module) {
     card.querySelector(".heating-label").textContent = heatingLabel(heating);
     card.querySelector(".heating-chip").classList.toggle("on-heat", heating === true);
     card.querySelector(".mode-value").textContent = modeFor(reportedModule);
+    refreshSchedule();
     card.querySelector(".device-connection").textContent = deviceConnection(reportedModule);
     card.querySelector(".device-connection").classList.toggle("unreachable", reportedModule.reachable === false);
     const modeChip = card.querySelector(".mode-chip"), mode = modeClass(reportedModule);
@@ -324,6 +371,8 @@ async function render(fresh = false){
       const me=mod.measured||{};
       const heating=heatingFor(mod),out=outdoorFor(d);
       const hl=`/history?device_id=${encodeURIComponent(d._id)}&module_id=${encodeURIComponent(mod._id)}`;
+      const pl=`/program?device_id=${encodeURIComponent(d._id)}&module_id=${encodeURIComponent(mod._id)}`;
+      const until=todayScheduleData(d,mod);
       const w=document.createElement("div");
       w.innerHTML=`<div class="card thermostat-card"><div class="battery">Battery <b>${mod.battery_percent == null ? "–" : esc(mod.battery_percent)+"%"}</b> ${help("battery","The thermostat's reported battery percentage. A dash means no value was provided.")}</div><div class="top"><div><div class="dial">${dial(me.temperature,summerMode(d,mod) ? null : me.setpoint_temp,heating,out)}</div><div class="dial-help">Temperature dial ${help("temperature dial","The large number is the measured room temperature. The target is the requested temperature, also shown by the white marker. The coloured arc shows the measured temperature. Outdoor temperature is shown below the heating icon when available.")}</div>
         <div class="override"><div class="override-controls"><button type="button" class="sec minus" aria-label="Decrease target by 0.5 degrees">−</button><button type="button" class="sec plus" aria-label="Increase target by 0.5 degrees">+</button></div><div class="override-message" role="status" aria-live="polite"></div></div></div><div>
@@ -331,7 +380,9 @@ async function render(fresh = false){
         <div class="k">${esc(d._id)} / ${esc(mod._id)} ${help("device identifiers","Identifiers for the gateway and thermostat module, in that order. They can help distinguish devices when troubleshooting.")}</div>
         <div class="device-connection ${mod.reachable === false ? "unreachable" : ""}">${esc(deviceConnection(mod))}</div>
         <div class="chips"><div class="chip heating-chip ${heating===true?"on-heat":""}"><span class="heating-label">${heatingLabel(heating)}</span> ${help("heating status","The boiler activity reported by the thermostat. Status unavailable means no usable value was reported.")}</div>
-          <div class="chip mode-chip ${modeClass(mod)}">Mode <b class="mode-value">${esc(modeFor(mod))}</b> ${help("mode","The thermostat's reported mode: schedule, away or a temporary manual override.")} <button type="button" class="sec resume-schedule" hidden>Return to schedule</button></div></div>
+          <div class="chip mode-chip ${modeClass(mod)}">Mode <b class="mode-value">${esc(modeFor(mod))}</b> ${help("mode","The thermostat's reported mode: schedule, away or a temporary manual override.")}<span class="mode-until"${until.visible ? "" : " hidden"}> · <span class="today-label" title="${esc(until.title)}">${esc(until.label)}</span></span></div>
+          <button type="button" class="sec chip resume-schedule" hidden>Return to schedule</button>
+          <a class="chip schedule-link" href="${esc(pl)}"${hideScheduleLink(mod) ? " hidden" : ""}>Full schedule →</a></div>
         <div class="mode-controls">
           <div class="mode-note">Heating controls ${help("heating controls","Away and system modes apply to the whole home. Winter and End away return to the heating schedule. Hot water boost is available only if reported by your boiler. Away enables heating in away mode; Summer is hot water only.")}</div>
           <div class="control-group"><div class="control-group-label">Presence</div><div class="control-buttons"><button type="button" class="sec action-away">Away</button><button type="button" class="sec action-away_resume" hidden>End away</button></div></div>
@@ -362,5 +413,9 @@ async function render(fresh = false){
   }}
 }
 let hasDashboard = false;
-render();setInterval(render,300000);
+function scheduleClockTick() {
+  refreshScheduleClocks();
+  setTimeout(scheduleClockTick, 60000 - Date.now() % 60000);
+}
+render();setInterval(render,300000);setTimeout(scheduleClockTick,60000 - Date.now() % 60000);
 </script>

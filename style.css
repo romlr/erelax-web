@@ -14,6 +14,7 @@ main{max-width:1100px;margin:auto;padding:24px}
 .chips{display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-top:14px}
 .chip{background:var(--card2);border-radius:999px;padding:6px 14px;font-size:13px}
 .chip b{color:var(--tx)}.on-heat{background:var(--heat-bg);color:var(--acc)}
+.mode-until{white-space:nowrap}
 .mode-manual{background:#56232c;color:#ffd9df}.mode-manual b{color:#ffd9df}
 .mode-away{background:#193d60;color:#d9ebff}.mode-away b{color:#d9ebff}
 .mode-mixed{background:#423162;color:#efe2ff}.mode-mixed b{color:#efe2ff}
@@ -36,9 +37,33 @@ table{border-collapse:collapse;width:100%}td,th{padding:5px 8px;border-bottom:1p
 select,input,button{font:inherit;color:var(--tx);background:var(--card2);border:1px solid var(--border);border-radius:8px;padding:7px 12px}
 button{cursor:pointer;background:var(--acc);border:0;color:#fff;font-weight:600}button.sec{background:var(--card2);color:var(--tx);border:1px solid var(--border)}
 :root:not([data-theme="light"]) button:not(.sec):not(.theme-toggle):not(.legend-toggle){color:#111}
-.week{display:grid;grid-template-columns:44px 1fr;gap:6px 10px;align-items:center;font-size:12px;color:var(--mut)}
+.week{display:grid;grid-template-columns:48px minmax(0,1fr);gap:6px 10px;align-items:center;font-size:12px;color:var(--mut)}
 .bar{display:flex;height:22px;border-radius:6px;overflow:hidden;background:#111}.bar i{display:block;height:100%}
 .hours{display:flex;justify-content:space-between;font-size:10px;color:var(--mut)}
+.program-title{margin:0}
+.program-note{color:var(--mut);font-size:13px;margin:8px 0 16px}
+.program-help{font-size:13px;margin:0 0 16px}
+.program-help ol{color:var(--mut);padding-left:20px;margin:8px 0}
+.program-filters{display:flex;gap:12px;flex-wrap:wrap}
+.program-filters label{min-width:180px;flex:1}
+.program-status{display:inline-block;margin:14px 0 0;padding:5px 10px;border-radius:8px;background:var(--card2);font-size:13px}
+.program-status[data-state="active"]{background:var(--success-bg);color:var(--ok)}
+.program-status[data-state="error"]{background:var(--error-bg);color:var(--error-text)}
+.program-day{font-size:12px;padding:5px 3px;font-weight:500}
+.program-day[aria-pressed="true"]{background:var(--success-bg);color:var(--ok);border-color:var(--ok);font-weight:700}
+.program-day:focus-visible{outline:2px solid var(--cool);outline-offset:2px}
+.program-table{overflow-x:auto;margin-top:12px}
+.program-table table{min-width:350px}
+.program-full{margin-top:18px}
+.program-actions{display:flex;gap:8px;flex-wrap:wrap;margin-top:14px}
+.program-editor-fields{padding:0;border:0;margin:0}
+.program-editor-fields h4{margin:18px 0 0}
+.program-zones{display:flex;flex-wrap:wrap;gap:12px}
+.program-zone,.program-edit-row label{display:flex;flex-direction:column;gap:5px;font-size:13px;color:var(--mut)}
+.program-zone input{width:80px}
+.program-edit-row{display:flex;align-items:end;gap:10px;flex-wrap:wrap;margin:10px 0}
+.program-edit-row select{min-width:130px}
+.program-edit-error{color:var(--mut);font-size:13px;margin:12px 0 0}
 .legend{display:flex;gap:14px;flex-wrap:wrap;margin-top:10px;font-size:12px;color:var(--mut)}.legend i{display:inline-block;width:10px;height:10px;border-radius:3px;margin-right:5px}
 .legend-toggle{background:transparent;color:var(--tx);border:1px solid var(--border);padding:4px 8px;font-size:12px;font-weight:500}
 .legend-toggle[aria-pressed="false"]{color:var(--mut);opacity:.65;text-decoration:line-through}
@@ -60,7 +85,7 @@ pre{overflow:auto;max-height:300px;font-size:12px;color:var(--mut)}details summa
 .override{text-align:center;margin-top:12px}
 .override-controls{display:flex;justify-content:center;align-items:center;gap:8px;flex-wrap:wrap}
 .override-controls button{font-size:20px;line-height:1;width:40px;height:40px;padding:0}
-.resume-schedule{font-size:12px;margin-left:6px;padding:4px 8px}
+button.sec.resume-schedule{font-size:13px;font-weight:normal;color:var(--cool);border:0;margin:0;padding:6px 14px}
 button:disabled,select:disabled{opacity:.5;cursor:not-allowed}
 .override-message{color:var(--mut);font-size:12px;margin-top:8px}
 .mode-controls{display:flex;flex-wrap:wrap;gap:12px;margin-top:16px}
@@ -93,5 +118,10 @@ button:disabled,select:disabled{opacity:.5;cursor:not-allowed}
   .history-custom button,.history-toolbar>button{grid-column:1/-1}
   .history-field select,.history-field input{min-width:0;width:100%}
   .history-toolbar button{min-height:44px}
+  .program-filters{display:grid;grid-template-columns:1fr}
+  .program-filters label{min-width:0}
+  .program-filters select{width:100%;min-height:44px}
+  .program-day{min-height:44px}
+  .program-actions button,.program-edit-row button{min-height:44px}
   .help>.help-tip{position:fixed;left:12px;right:12px;top:auto;bottom:12px;width:auto;max-width:none}
 }

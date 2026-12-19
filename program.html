@@ -7,66 +7,289 @@
 <header><b class="brand"><img src="/erelax-logo.png" alt="">Vaillant eRELAX</b><nav><a href="/">Dashboard</a><a href="/history">History</a><a class="on" href="/program">Program</a><a href="/setup">Setup</a><button id="theme-toggle" class="theme-toggle" type="button">☀ Light mode</button></nav></header>
 <main>
   <div class="card">
-    <h2>Heating program</h2>
-    <p>Preview your weekly schedule. Selecting a program here does not change your heating; ★ marks the active program.</p>
-    <div style="display:flex;gap:12px;flex-wrap:wrap;align-items:center">
-      <label for="device">Thermostat</label><select id="device"></select>
-      <label for="program">Program</label><select id="program"></select>
+    <h2 class="program-title">Heating program</h2>
+    <p class="program-note">Choose a program to preview it. Selecting it here does not activate it. Overrides and system modes may affect actual heating.</p>
+    <details class="program-help" open>
+      <summary>How to use this page</summary>
+      <ol>
+        <li>Select a program and a day in the weekly overview to preview it.</li>
+        <li>Choose <b>Edit schedule</b> to change times or zone temperatures. Copy a day, then select another day and paste to replace its schedule.</li>
+        <li>Choose <b>Save schedule</b> to send your draft, or <b>Activate this program</b> to switch programs.</li>
+      </ol>
+    </details>
+    <div class="program-filters">
+      <label class="history-field" for="device">Thermostat<select id="device" disabled></select></label>
+      <label class="history-field" for="program">Program<select id="program" disabled></select></label>
     </div>
-    <p id="message" class="k" role="status">Loading…</p>
+    <p id="message" class="program-status" role="status">Loading…</p>
+    <div class="program-actions">
+      <button id="activate" type="button" class="sec" disabled>Activate this program</button>
+      <button id="edit" type="button" class="sec" disabled>Edit schedule</button>
+      <button id="reload" type="button" class="sec" hidden>Reload program data</button>
+    </div>
   </div>
-  <div class="card"><h3>Weekly overview</h3><div id="week"></div></div>
-  <div class="card"><h3>Schedule details</h3><div id="details" style="overflow-x:auto"></div></div>
+  <div id="editor-card" class="card" hidden>
+    <h3 class="program-title">Edit schedule</h3>
+    <p class="program-note">Changes are a draft until you select Save schedule. Saving an active program changes its live heating schedule. Choose a day below to edit its changes.</p>
+    <fieldset id="editor-fields" class="program-editor-fields">
+      <div id="editor"></div>
+      <div class="program-actions">
+        <button id="copy-day" type="button" class="sec">Copy day</button>
+        <button id="paste-day" type="button" class="sec" disabled>Paste to day</button>
+      </div>
+      <p id="copy-message" class="program-note" role="status">Copy a day, select another day, then paste. Pasting replaces that day's schedule in your draft.</p>
+    </fieldset>
+    <p id="edit-error" class="program-edit-error" role="alert"></p>
+    <div class="program-actions">
+      <button id="save" type="button" class="sec" disabled>Save schedule</button>
+      <button id="cancel" type="button" class="sec">Cancel editing</button>
+    </div>
+  </div>
+  <div class="card">
+    <h3 class="program-title">Weekly overview</h3>
+    <p id="timezone" class="program-note">Select a day to see its schedule.</p>
+    <div id="week"></div>
+  </div>
+  <div class="card">
+    <h3 id="day-heading" class="program-title">Schedule details</h3>
+    <div id="details" class="program-table"></div>
+    <details id="full-schedule" class="program-full" hidden>
+      <summary>View full-week schedule</summary>
+      <div id="all-details" class="program-table"></div>
+    </details>
+  </div>
 </main>
 <script src="/program.js"></script>
 <script>
 const $ = id => document.getElementById(id);
 const params = new URLSearchParams(location.search);
 let devices = [];
+let selectedDay = 0, today = 0;
+let edit = null, busy = true, blocked = false, notice = "";
+let copiedDay = null, copyMessage = "";
 
-function showProgram() {
-  const module = devices[Number($("device").value)];
-  const program = module?.programs[Number($("program").value)];
-  $("message").textContent = program ? (program.selected ? "Active program" : "Preview only — not the active program") : "No program available for this thermostat.";
-  $("week").innerHTML = program ? Programs.week(program) : "No program available.";
-  $("details").innerHTML = program ? Programs.table(program) : "";
+const selectedModule = () => devices[Number($("device").value)];
+const selectedProgram = () => selectedModule()?.programs[Number($("program").value)];
+const activePrograms = module => (module?.programs || []).filter(item => item.selected === true);
+
+function showProgram(focusDay = false) {
+  const module = selectedModule();
+  const program = selectedProgram();
+  const active = program?.selected === true;
+  const activeItems = activePrograms(module);
+  const knownActive = activeItems.length === 1 && typeof activeItems[0].program_id === "string" && !!activeItems[0].program_id;
+  const status = program ? (active ? "Reported active program" : knownActive ?
+    "Preview only — not the active program" : "Preview only — active program not reported") : "No program available for this thermostat.";
+  $("message").textContent = notice || (edit ? `${status} · Editing draft` : status);
+  $("message").dataset.state = blocked ? "error" : active ? "active" : "preview";
+  $("device").disabled = busy || blocked || !!edit || !devices.length;
+  $("program").disabled = busy || blocked || !!edit || !module?.programs.length;
+  $("activate").disabled = busy || blocked || !!edit || !program || active || !knownActive || typeof program.program_id !== "string";
+  $("edit").disabled = busy || blocked || !!edit || !program || typeof program.program_id !== "string";
+  $("reload").hidden = !blocked;
+  $("editor-card").hidden = !edit;
+  $("editor-fields").disabled = busy || blocked;
+  $("cancel").disabled = busy || blocked;
+  let shown = program;
+  if (edit) {
+    try { shown = Programs.draftProgram(program, edit); } catch { /* Keep showing the last reported schedule while the draft is invalid. */ }
+    $("editor").innerHTML = Programs.editor(program, edit, selectedDay);
+    $("copy-day").textContent = `Copy ${Programs.dayName(selectedDay)}`;
+    $("paste-day").textContent = `Paste to ${Programs.dayName(selectedDay)}`;
+    $("copy-day").disabled = busy || blocked;
+    $("paste-day").disabled = busy || blocked || !copiedDay || copiedDay.day === selectedDay;
+    $("copy-message").textContent = copyMessage || "Copy a day, select another day, then paste. Pasting replaces that day's schedule in your draft.";
+    validateEdit();
+  } else {
+    $("save").disabled = true;
+  }
+  $("week").innerHTML = shown ? Programs.week(shown, selectedDay, today) : "No program available.";
+  $("day-heading").textContent = program ? `${Programs.dayName(selectedDay)} schedule` : "Schedule details";
+  $("details").innerHTML = shown ? Programs.table(shown, selectedDay) : "";
+  $("all-details").innerHTML = shown ? Programs.table(shown) : "";
+  $("full-schedule").hidden = !program;
+  for (const button of $("week").querySelectorAll(".program-day")) {
+    button.disabled = busy || blocked;
+    button.addEventListener("click", () => {
+      selectedDay = Number(button.dataset.day);
+      showProgram(true);
+    });
+  }
+  if (focusDay) $("week").querySelector(`[data-day="${selectedDay}"]`)?.focus();
 }
 
 function showDevice() {
-  const module = devices[Number($("device").value)];
+  const module = selectedModule();
+  const local = Programs.dayFor(module?.timezone);
+  today = selectedDay = local.day;
+  $("timezone").textContent = `Select a day to see its schedule. Today: ${Programs.dayName(today)} (${local.timezone || "your computer's time zone"}).`;
   $("program").replaceChildren();
   for (const [index, program] of (module?.programs || []).entries()) {
-    const option = new Option(`${program.name || program.program_id || "Program"}${program.selected ? " ★ active" : ""}`, index);
-    option.selected = !!program.selected;
+    const option = new Option(`${program.name || program.program_id || "Program"}${program.selected === true ? " ★ active" : ""}`, index);
+    option.selected = program.selected === true;
     $("program").add(option);
   }
-  $("program").disabled = !$("program").options.length;
   showProgram();
+}
+
+function validateEdit() {
+  try {
+    const changed = Programs.draftChanged(selectedProgram(), edit);
+    $("edit-error").textContent = changed ? "Unsaved changes" : "No changes yet";
+    $("save").disabled = busy || blocked || !changed;
+  } catch (error) {
+    $("edit-error").textContent = error.message;
+    $("save").disabled = true;
+  }
+}
+
+async function load(preferred = null) {
+    const response = await fetch("/api/status?fresh=1");
+    const result = await response.json();
+    if (!response.ok || result.status === "error") throw new Error(result.error?.message || result.error || "Could not load thermostat data.");
+    devices = [];
+    for (const device of result.body?.devices || []) {
+      for (const module of device.modules || []) devices.push({deviceId: device._id, moduleId: module._id, name: module.module_name || module._id, timezone: device.place?.timezone, programs: module.therm_program_list || []});
+    }
+    if (!devices.length) throw new Error("No thermostat found.");
+    $("device").replaceChildren();
+    devices.forEach((module, index) => {
+      const option = new Option(module.name, index);
+      option.selected = module.deviceId === (preferred?.deviceId || params.get("device_id")) && module.moduleId === (preferred?.moduleId || params.get("module_id"));
+      $("device").add(option);
+    });
+    if (preferred) {
+      const matches = devices.flatMap((item, index) => item.deviceId === preferred.deviceId && item.moduleId === preferred.moduleId ? [index] : []);
+      if (matches.length !== 1) throw new Error("The thermostat is no longer uniquely available.");
+      $("device").value = String(matches[0]);
+    }
+    showDevice();
+    if (preferred) {
+      const matches = selectedModule().programs.flatMap((item, index) => item.program_id === preferred.programId ? [index] : []);
+      if (matches.length !== 1) throw new Error("The program is no longer uniquely available.");
+      $("program").value = String(matches[0]);
+    }
 }
 
 async function init() {
   try {
-    const response = await fetch("/api/status");
-    const result = await response.json();
-    if (!response.ok || result.status === "error") throw new Error(result.error?.message || result.error || "Could not load thermostat data.");
-    for (const device of result.body?.devices || []) {
-      for (const module of device.modules || []) devices.push({deviceId: device._id, moduleId: module._id, name: module.module_name || module._id, programs: module.therm_program_list || []});
-    }
-    if (!devices.length) throw new Error("No thermostat found.");
-    devices.forEach((module, index) => {
-      const option = new Option(module.name, index);
-      option.selected = module.deviceId === params.get("device_id") && module.moduleId === params.get("module_id");
-      $("device").add(option);
-    });
-    showDevice();
+    await load();
+    busy = false;
+    showProgram();
   } catch (error) {
-    $("message").textContent = error.message || String(error);
-    $("message").style.color = "var(--bad)";
-    $("device").disabled = true;
-    $("program").disabled = true;
+    busy = false;
+    blocked = true;
+    notice = error.message || String(error);
+    showProgram();
   }
 }
-$("device").addEventListener("change", showDevice);
-$("program").addEventListener("change", showProgram);
+
+async function submit(action) {
+  if (busy || blocked) return;
+  const module = selectedModule(), program = selectedProgram();
+  if (!module || !program) return;
+  let changes;
+  try {
+    if (action === "save") {
+      if (!edit || !Programs.draftChanged(program, edit)) return;
+      changes = Programs.draftPayload(program, edit);
+    } else if (edit || activePrograms(module).length !== 1 || program.selected === true) return;
+  } catch (error) {
+    $("edit-error").textContent = error.message;
+    return;
+  }
+  const preferred = {deviceId:module.deviceId, moduleId:module.moduleId, programId:program.program_id};
+  const body = {device_id:module.deviceId, module_id:module.moduleId, program_id:program.program_id,
+    action, baseline:program, expected_active:activePrograms(module)[0]?.program_id};
+  if (changes) body.edit = changes;
+  busy = true;
+  notice = action === "save" ? "Saving and checking the reported schedule…" : "Activating and checking the reported program…";
+  showProgram();
+  try {
+    const response = await fetch("/api/program", {method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify(body)});
+    const result = await response.json();
+    if (!response.ok || result.confirmed !== true) throw new Error(result.error || "The change could not be confirmed.");
+    edit = null;
+    copiedDay = null;
+    copyMessage = "";
+    await load(preferred);
+    notice = action === "save" ? "Schedule saved and confirmed by the thermostat." : "Active program confirmed by the thermostat.";
+    busy = false;
+    showProgram();
+  } catch (error) {
+    busy = false;
+    blocked = true;
+    notice = `${error.message || "The change could not be confirmed."} Reload program data and check before trying again.`;
+    showProgram();
+  }
+}
+
+$("device").addEventListener("change", () => { notice = ""; showDevice(); });
+$("program").addEventListener("change", () => { notice = ""; showProgram(); });
+$("edit").addEventListener("click", () => {
+  try {
+    edit = Programs.draft(selectedProgram());
+    copiedDay = null;
+    copyMessage = "";
+    notice = "";
+    showProgram();
+  } catch (error) {
+    notice = error.message;
+    showProgram();
+  }
+});
+$("cancel").addEventListener("click", () => { edit = null; copiedDay = null; copyMessage = ""; notice = ""; showProgram(); });
+$("activate").addEventListener("click", () => submit("activate"));
+$("save").addEventListener("click", () => submit("save"));
+$("reload").addEventListener("click", () => location.reload());
+$("copy-day").addEventListener("click", () => {
+  if (!edit || busy || blocked) return;
+  try {
+    copiedDay = {day:selectedDay, slots:Programs.copyDay(selectedProgram(), edit, selectedDay)};
+    copyMessage = `${Programs.dayName(selectedDay)} copied. Select another day, then paste.`;
+  } catch (error) {
+    copyMessage = error.message;
+  }
+  showProgram();
+});
+$("paste-day").addEventListener("click", () => {
+  if (!edit || busy || blocked || !copiedDay || copiedDay.day === selectedDay) return;
+  try {
+    Programs.pasteDay(selectedProgram(), edit, selectedDay, copiedDay.slots);
+    copyMessage = `${Programs.dayName(copiedDay.day)} pasted to ${Programs.dayName(selectedDay)}. Review the draft, then save.`;
+  } catch (error) {
+    copyMessage = error.message;
+  }
+  showProgram();
+});
+function updateDraft(event) {
+  if (!edit || busy || blocked) return;
+  const {kind, index} = event.target.dataset;
+  if (kind === "temp" && edit.temperatures[index]) edit.temperatures[index].temp = event.target.value;
+  if (kind === "time" && edit.timetable[index]) edit.timetable[index].time = event.target.value;
+  if (kind === "zone" && edit.timetable[index]) edit.timetable[index].id = Number(event.target.value);
+  validateEdit();
+}
+$("editor").addEventListener("input", updateDraft);
+$("editor").addEventListener("change", event => { updateDraft(event); if (edit && !busy && !blocked) showProgram(); });
+$("editor").addEventListener("click", event => {
+  if (!edit || busy || blocked) return;
+  if (event.target.dataset.remove !== undefined) {
+    edit.timetable.splice(Number(event.target.dataset.remove), 1);
+  } else if (event.target.dataset.add !== undefined) {
+    if (edit.timetable.length >= 1000) { $("edit-error").textContent = "The schedule has too many changes."; return; }
+    const occupied = new Set(edit.timetable.filter(slot => slot.day === selectedDay).map(slot => slot.time));
+    let minutes = 360;
+    while (occupied.has(`${String(Math.floor(minutes / 60)).padStart(2, "0")}:${String(minutes % 60).padStart(2, "0")}`) && minutes < 1439) minutes++;
+    const newTime = `${String(Math.floor(minutes / 60)).padStart(2, "0")}:${String(minutes % 60).padStart(2, "0")}`;
+    if (occupied.has(newTime)) { $("edit-error").textContent = "This day has no available times."; return; }
+    const before = edit.timetable.filter(slot => /^\d\d:\d\d$/.test(slot.time)).map(slot => ({
+      id:slot.id, offset:slot.day * 1440 + Number(slot.time.slice(0, 2)) * 60 + Number(slot.time.slice(3)),
+    })).sort((a, b) => a.offset - b.offset);
+    const previous = before.filter(slot => slot.offset <= selectedDay * 1440 + minutes).pop() || before.at(-1);
+    edit.timetable.push({id:previous?.id ?? selectedProgram().zones[0].id, day:selectedDay, time:newTime, source:null});
+  } else return;
+  showProgram();
+});
 init();
 </script>

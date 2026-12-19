@@ -6,9 +6,10 @@ const vm = require("node:vm");
 function harness(options = {}) {
   const html = fs.readFileSync("index.html", "utf8");
   const script = html.match(/<script>([\s\S]*?)<\/script>/)[1]
-    .replace(/render\(\);setInterval\(render,300000\);/, "");
+    .replace(/render\(\);setInterval\(render,300000\);setTimeout\(scheduleClockTick,60000 - Date.now\(\) % 60000\);/, "");
   const timers = [], writes = [], reads = [];
-  let reported = options.target === undefined ? 20.5 : options.target, outdoor = 7.5, outcome = "ok", away = false, manual = true,
+  let reported = options.target === undefined ? 20.5 : options.target, outdoor = 7.5, outcome = "ok", away = options.away ?? false, manual = options.manual ?? true,
+    manualEnd = options.manualEnd,
     system = options.system === undefined ? "winter" : options.system, boost = false, reachable = true, readGate = null, failRead = false, failMarkup = false, markup = "";
   const element = () => ({
     disabled: false, hidden: true, textContent: "", innerHTML: "", value: "", attributes: {}, dataset: {},
@@ -20,6 +21,7 @@ function harness(options = {}) {
 
   const nodes = {".minus": element(), ".plus": element(), ".resume-schedule": element(),
     ".override-message": element(), ".dial": element(), ".mode-value": element(),
+    ".today-label": element(), ".mode-until": element(), ".schedule-link": element(),
     ".action-away": element(), ".action-away_resume": element(),
     ".action-winter": element(), ".action-summer": element(), ".action-frost": element(), ".action-boost": element(),
     ".device-connection": {...element(), classList: {toggle(name, value) { this[name] = value; }}},
@@ -49,9 +51,16 @@ function harness(options = {}) {
       }};
     },
   };
+  let now = options.now;
+  class FixedDate extends Date {
+    constructor(...args) { super(...(args.length ? args : [now])); }
+    static now() { return new Date(now).getTime(); }
+  }
+  let schedulePrograms = options.programs;
   const context = vm.createContext({
     document, Hist: {loadChart: (...args) => { historyCalls.push(args); return Promise.resolve({points: [], activity: []}); },
       mount: container => { container.innerHTML = "<svg>history chart</svg>"; }},
+    Date: options.now ? FixedDate : Date, Intl,
     Option: class {}, confirm: () => { throw new Error("Unexpected confirmation"); },
     setTimeout: (callback, delay) => timers.push({callback, delay}),
     fetch: async (url, requestOptions) => {
@@ -66,15 +75,16 @@ function harness(options = {}) {
       reads.push({url, options: requestOptions});
       if (failRead) { failRead = false; throw new Error("Connection lost"); }
       const data = {status: "ok", body: {devices: [
-        {_id: "d", system_mode: system, setpoint_hwb: {setpoint_activate: boost},
+        {_id: "d", place: {timezone: options.timezone}, system_mode: system, setpoint_hwb: {setpoint_activate: boost},
           outdoor_temperature: {te: outdoor}, modules: [{_id: "m", therm_system_mode: options.moduleSystem, reachable, last_therm_seen: 1700000000, boiler_status: true, measured: {temperature: 20, setpoint_temp: reported},
-          setpoint_manual: {setpoint_activate: manual && !away}, setpoint_away: {setpoint_activate: away}}]},
+          therm_program_list:schedulePrograms, setpoint_manual: {setpoint_activate: manual && !away, ...(manualEnd === undefined ? {} : {setpoint_endtime:manualEnd})}, setpoint_away: {setpoint_activate: away}}]},
       ]}};
       if (readGate) { const gate = readGate; readGate = null; await gate; }
       return {ok: true, json: async () => data};
     },
   });
-  vm.runInContext(`${script};globalThis.setup=setupOverride;globalThis.modeFor=modeFor;globalThis.modeClass=modeClass;globalThis.heatingFor=heatingFor;globalThis.dial=dial;globalThis.canResume=canResume;globalThis.scheduleReported=scheduleReported;globalThis.renderDashboard=render;globalThis.renderHelp=help`, context);
+  vm.runInContext(fs.readFileSync("program.js", "utf8"), context);
+  vm.runInContext(`${script};globalThis.setup=setupOverride;globalThis.modeFor=modeFor;globalThis.modeClass=modeClass;globalThis.heatingFor=heatingFor;globalThis.dial=dial;globalThis.canResume=canResume;globalThis.scheduleReported=scheduleReported;globalThis.renderDashboard=render;globalThis.renderHelp=help;globalThis.refreshClocks=refreshScheduleClocks;globalThis.scheduleData=todayScheduleData`, context);
   context.setup(card, {_id: "d", system_mode: system, setpoint_hwb: {setpoint_activate: boost}, setpoint_default_duration: 120},
     {_id: "m", therm_system_mode: options.moduleSystem, measured: {setpoint_temp: reported}, setpoint_away: {setpoint_activate: false}});
   return {nodes: exposedNodes, temperatureMessage, modeMessage, timers, writes, reads, main, mini, connection, updated, historyCalls, render: context.renderDashboard, help: context.renderHelp, modeFor: context.modeFor, modeClass: context.modeClass, heatingFor: context.heatingFor, dial: context.dial, canResume: context.canResume, scheduleReported: context.scheduleReported, setReported(value) { reported = value; },
@@ -82,7 +92,8 @@ function harness(options = {}) {
     failNextRead() { failRead = true; }, failNextRender() { failMarkup = true; },
     setOutcome(value) { outcome = value; }, setAway(value) { away = value; }, setManual(value) { manual = value; },
     setOutdoor(value) { outdoor = value; }, setSystem(value) { system = value; }, setBoost(value) { boost = value; },
-    setReachable(value) { reachable = value; }, markup() { return markup; }};
+    setReachable(value) { reachable = value; }, setPrograms(value) { schedulePrograms = value; }, setNow(value) { now = value; },
+    setManualEnd(value) { manualEnd = value; }, scheduleData:context.scheduleData, refreshClocks: context.refreshClocks, markup() { return markup; }};
 }
 
 test("help tooltips use hover and keyboard focus rather than click toggles", () => {
@@ -107,6 +118,109 @@ test("dashboard retains the history chart without the program card", async () =>
   assert.equal(h.mini.innerHTML, "<svg>history chart</svg>");
   assert.doesNotMatch(h.markup(), /class="system-value"/);
   assert.match(fs.readFileSync("index.html", "utf8"), /<a href="\/program">Program<\/a>/);
+});
+
+const schedule = {
+  selected: true, name: "Home",
+  zones: [{id:1, name:"Night <safe>", temp:16}, {id:2, name:"Comfort", temp:21}],
+  timetable: [{id:2, m_offset:360}, {id:1, m_offset:1320}],
+};
+
+test("dashboard shows next target change inside the schedule badge using thermostat time", async () => {
+  const h = harness({programs:[schedule, {...schedule, selected:false, name:"Other"}],
+    manual:false, timezone:"Europe/Paris", now:"2026-03-29T23:30:00Z"});
+  await h.render();
+  assert.match(h.markup(), /class="chip mode-chip mode-schedule"[^>]*>[^<]*<b[^>]*>Schedule<\/b>[\s\S]*?class="today-label"[^>]*>Up to 06:00<\/span>[\s\S]*?<\/div>\s*<button[^>]*class="sec chip resume-schedule"[^>]*>Return to schedule<\/button>\s*<a class="chip schedule-link"/);
+  assert.doesNotMatch(h.markup(), /today-slot|Planned today/);
+  assert.match(h.markup(), /href="\/program\?device_id=d&amp;module_id=m">Full schedule/);
+});
+
+test("dashboard avoids guessing the active or malformed schedule", async () => {
+  for (const programs of [[], [schedule, {...schedule}], [{...schedule, timetable:[{id:99, m_offset:0}]}]]) {
+    const h = harness({programs, manual:false, timezone:"Europe/Paris", now:"2026-03-29T23:30:00Z"});
+    await h.render();
+    assert.match(h.markup(), /Up to –/);
+  }
+});
+
+test("the schedule time is hidden when away, summer, frost or mixed mode prevents relying on it", async () => {
+  for (const options of [{away:true}, {manual:false, system:"summer"}, {manual:false, system:"frostguard"}]) {
+    const h = harness({...options, programs:[schedule], timezone:"Europe/Paris", now:"2026-03-29T23:30:00Z"});
+    await h.render();
+    assert.match(h.markup(), /class="mode-until" hidden/);
+  }
+  const h = harness({now:"2026-03-29T23:30:00Z"});
+  const device = {system_mode:"winter", place:{timezone:"Europe/Paris"}};
+  assert.equal(h.scheduleData(device, {setpoint_manual:{setpoint_activate:true},
+    setpoint_away:{setpoint_activate:true}, therm_program_list:[schedule]}).visible, false);
+  assert.equal(h.scheduleData(device, {therm_program_list:[schedule]}).visible, false);
+});
+
+test("manual mode shows the reported override expiry instead of the scheduled change", async () => {
+  const end = Date.parse("2026-03-30T06:00:00Z") / 1000;
+  const h = harness({programs:[schedule], manual:true, manualEnd:end,
+    timezone:"Europe/Paris", now:"2026-03-29T23:30:00Z"});
+  await h.render();
+  assert.match(h.markup(), /class="chip mode-chip mode-manual"[^>]*>[^<]*<b[^>]*>Manual override<\/b>[\s\S]*?class="today-label"[^>]*>Up to 08:00<\/span>[\s\S]*?<\/div>/);
+  assert.match(h.markup(), /Reported manual override end time/);
+  assert.match(h.markup(), /class="chip schedule-link"[^>]* hidden>Full schedule/);
+});
+
+test("schedule link follows the reported manual and schedule modes", async () => {
+  const h = harness({manual:true, programs:[schedule], timezone:"Europe/Paris", now:"2026-03-29T23:30:00Z"});
+  await h.render();
+  assert.match(h.markup(), /class="chip mode-chip mode-manual"(?:(?!<\/div>)[\s\S])*<\/div>\s*<button[^>]*class="sec chip resume-schedule"[^>]*>Return to schedule<\/button>/);
+  assert.match(h.markup(), /class="chip schedule-link"[^>]* hidden>Full schedule/);
+  assert.equal(h.nodes[".resume-schedule"].hidden, false);
+  await h.nodes[".resume-schedule"].click();
+  h.setManual(false);
+  await h.timers.shift().callback();
+  assert.equal(h.nodes[".schedule-link"].hidden, false);
+  assert.equal(h.nodes[".resume-schedule"].hidden, true);
+  await h.nodes[".plus"].click();
+  h.setManual(true);
+  h.setReported(21);
+  await h.timers.pop().callback();
+  assert.equal(h.nodes[".schedule-link"].hidden, true);
+});
+
+test("manual expiry requires a valid future reported time and supports legacy data", () => {
+  const h = harness({now:"2026-03-29T23:30:00Z"});
+  const device = {place:{timezone:"Europe/Paris"}};
+  const module = {setpoint_manual:{setpoint_activate:true}, therm_program_list:[schedule]};
+  assert.equal(h.scheduleData(device, module).label, "Up to –");
+  module.setpoint_manual.setpoint_endtime = "123";
+  assert.equal(h.scheduleData(device, module).label, "Up to –");
+  module.setpoint_manual.setpoint_endtime = Date.parse("2026-03-29T23:00:00Z") / 1000;
+  assert.equal(h.scheduleData(device, module).label, "Up to –");
+  const end = Date.parse("2026-03-30T23:00:00Z") / 1000;
+  assert.equal(h.scheduleData(device, {setpoint:{setpoint_mode:"manual", setpoint_endtime:end}}).label, "Up to 01:00 (Tue)");
+  assert.equal(h.scheduleData(device, {setpoint_manual:{setpoint_activate:false}, setpoint_away:{setpoint_activate:false},
+    therm_program_list:[schedule]}).label, "Up to 06:00");
+});
+
+test("confirmation refreshes the upcoming time without a new dashboard render", async () => {
+  const h = harness({programs:[schedule], timezone:"Europe/Paris", now:"2026-03-29T23:30:00Z"});
+  await h.nodes[".plus"].click();
+  h.setReported(21);
+  h.setManualEnd(Date.parse("2026-03-30T06:00:00Z") / 1000);
+  h.setPrograms([{...schedule, timetable:[{id:2, m_offset:480}, {id:1, m_offset:1320}]}]);
+  await h.timers.shift().callback();
+  assert.equal(h.nodes[".today-label"].textContent, "Up to 08:00");
+  assert.equal(h.writes.length, 1);
+});
+
+test("upcoming time updates at the scheduled minute without fetching or writing", async () => {
+  const h = harness({programs:[schedule], manual:false, timezone:"Europe/Paris", now:"2026-03-30T03:59:00Z"});
+  await h.render();
+  h.refreshClocks();
+  assert.equal(h.nodes[".today-label"].textContent, "Up to 06:00");
+  const reads = h.reads.length;
+  h.setNow("2026-03-30T04:00:00Z");
+  h.refreshClocks();
+  assert.equal(h.nodes[".today-label"].textContent, "Up to 22:00");
+  assert.equal(h.reads.length, reads);
+  assert.equal(h.writes.length, 0);
 });
 
 test("system controls highlight the module's mode when the device mode is missing", async () => {

@@ -45,6 +45,89 @@ _auth_lock = threading.RLock()
 THERMOSTAT_DATA = {"device_type": "NAVaillant", "data_amount": "app", "sync_device_id": "all"}
 
 
+def schedule_module(status, device_id, module_id):
+    if status.get("status") != "ok":
+        raise RuntimeError("Could not verify the current thermostat data.")
+    matches = [module for device in status.get("body", {}).get("devices", [])
+               if device.get("_id") == device_id for module in device.get("modules", [])
+               if module.get("_id") == module_id]
+    if len(matches) != 1:
+        raise ValueError("Could not uniquely identify the thermostat.")
+    return matches[0]
+
+
+def schedule_program(module, program_id):
+    programs = module.get("therm_program_list")
+    if not isinstance(programs, list):
+        raise ValueError("Programs are not available for this thermostat.")
+    matches = [p for p in programs if isinstance(p, dict) and p.get("program_id") == program_id]
+    if len(matches) != 1:
+        raise ValueError("Could not uniquely identify the program.")
+    return matches[0]
+
+
+def schedule_edit(program, edit):
+    """Apply a validated draft to fresh server data, retaining unedited fields."""
+    zones, timetable = program.get("zones"), program.get("timetable")
+    if not isinstance(zones, list) or not zones or not isinstance(timetable, list) or not timetable:
+        raise ValueError("This program does not contain an editable schedule.")
+    if not isinstance(program.get("name"), str):
+        raise ValueError("The program name is not available.")
+    by_id, original = {}, {}
+    for zone in zones:
+        if not isinstance(zone, dict):
+            raise ValueError("Unrecognized zone data.")
+        ident, temp, hw = zone.get("id"), zone.get("temp"), zone.get("hw")
+        if (type(ident) is not int or ident in by_id or type(temp) not in (int, float)
+                or not math.isfinite(temp) or type(hw) is not bool):
+            raise ValueError("Unrecognized zone data; no change was sent.")
+        by_id[ident] = zone
+    for slot in timetable:
+        if not isinstance(slot, dict):
+            raise ValueError("Unrecognized timetable data.")
+        offset, ident = slot.get("m_offset"), slot.get("id")
+        if (type(offset) is not int or not 0 <= offset < 10080 or offset in original
+                or type(ident) is not int or ident not in by_id):
+            raise ValueError("Unrecognized timetable data; no change was sent.")
+        original[offset] = slot
+    if not isinstance(edit, dict) or set(edit) != {"temperatures", "timetable"}:
+        raise ValueError("Invalid schedule draft.")
+    temperatures, slots = edit["temperatures"], edit["timetable"]
+    if not isinstance(temperatures, list) or len(temperatures) != len(zones):
+        raise ValueError("All zone temperatures are required.")
+    updated_zones, seen = [], set()
+    for item in temperatures:
+        if not isinstance(item, dict) or set(item) != {"id", "temp"}:
+            raise ValueError("Invalid zone temperature.")
+        ident, temp = item["id"], item["temp"]
+        if (type(ident) is not int or ident not in by_id or ident in seen
+                or type(temp) not in (int, float) or not math.isfinite(temp)):
+            raise ValueError("Invalid zone temperature.")
+        if temp != by_id[ident]["temp"] and not (5 <= temp <= 30 and temp * 2 == round(temp * 2)):
+            raise ValueError("Changed temperatures must be 5–30°C in 0.5°C steps.")
+        seen.add(ident)
+    values = {item["id"]: item["temp"] for item in temperatures}
+    for zone in zones:
+        updated_zones.append({**zone, "temp": values[zone["id"]]})
+    if not isinstance(slots, list) or not 1 <= len(slots) <= 1000:
+        raise ValueError("The week must contain at least one schedule change.")
+    updated_slots, offsets, sources = [], set(), set()
+    for item in slots:
+        if not isinstance(item, dict) or set(item) != {"id", "m_offset", "source"}:
+            raise ValueError("Invalid schedule change.")
+        ident, offset, source = item["id"], item["m_offset"], item["source"]
+        if (type(ident) is not int or ident not in by_id or type(offset) is not int
+                or not 0 <= offset < 10080 or offset in offsets
+                or (source is not None and (type(source) is not int or source not in original or source in sources))):
+            raise ValueError("Schedule changes must have unique times and valid zones.")
+        offsets.add(offset)
+        if source is not None:
+            sources.add(source)
+        updated_slots.append({**(original[source] if source is not None else {}), "id": ident, "m_offset": offset})
+    updated_slots.sort(key=lambda slot: slot["m_offset"])
+    return updated_zones, updated_slots
+
+
 def post(path, data, token=None, *, json_body=False):
     headers = {"Content-Type": "application/json" if json_body else "application/x-www-form-urlencoded"}
     if token:
@@ -245,6 +328,8 @@ class H(BaseHTTPRequestHandler):
         try:
             if self.path == "/api/override":
                 return self.set_override()
+            if self.path == "/api/program":
+                return self.set_program()
             if self.path not in ("/api/config", "/api/test"):
                 return self.send(404, {"error": "not found"})
             if not self.local_json_request():
@@ -284,6 +369,89 @@ class H(BaseHTTPRequestHandler):
             self.send(415, {"error": "Expected JSON."})
             return False
         return True
+
+    def set_program(self):
+        if not self.local_json_request():
+            return
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+            if not 0 < length <= 131072:
+                raise ValueError("Invalid request size.")
+            body = json.loads(self.rfile.read(length))
+            if not isinstance(body, dict):
+                raise ValueError("Expected a JSON object.")
+            device_id, module_id, program_id = (body.get(key) for key in ("device_id", "module_id", "program_id"))
+            if not all(isinstance(value, str) and 0 < len(value) <= 128 for value in (device_id, module_id, program_id)):
+                raise ValueError("Invalid thermostat or program identifiers.")
+            action, baseline = body.get("action"), body.get("baseline")
+            if action not in ("save", "activate") or not isinstance(baseline, dict):
+                raise ValueError("Invalid program request.")
+        except (ValueError, json.JSONDecodeError) as e:
+            return self.send(400, {"error": str(e)})
+
+        attempted = False
+        try:
+            with _override_lock:
+                status = api("api/getthermostatsdata", THERMOSTAT_DATA, ttl=0)
+                try:
+                    module = schedule_module(status, device_id, module_id)
+                    current = schedule_program(module, program_id)
+                    if current != baseline:
+                        return self.send(409, {"error": "The program changed since it was loaded. Reload it before making changes."})
+                    if action == "save":
+                        zones, timetable = schedule_edit(current, body.get("edit"))
+                        path = "api/syncschedule"
+                        payload = {"device_id": device_id, "module_id": module_id, "schedule_id": program_id,
+                                   "name": current["name"], "zones": json.dumps(zones),
+                                   "timetable": json.dumps(timetable)}
+                    else:
+                        active = [p.get("program_id") for p in module["therm_program_list"]
+                                  if isinstance(p, dict) and p.get("selected") is True]
+                        if (len(active) != 1 or not isinstance(active[0], str) or not active[0]
+                                or active[0] != body.get("expected_active")):
+                            return self.send(409, {"error": "The active program changed or is unavailable. Reload before activating."})
+                        schedule_program(module, active[0])
+                        if active[0] == program_id:
+                            return self.send(409, {"error": "This program is already active."})
+                        path = "api/switchschedule"
+                        payload = {"device_id": device_id, "module_id": module_id, "schedule_id": program_id}
+                except ValueError as e:
+                    return self.send(400, {"error": str(e)})
+                try:
+                    token = access_token()
+                    attempted = True
+                    result = post(path, payload, token)
+                except RuntimeError as e:
+                    if "HTTP 403" in str(e):
+                        return self.send(502, {"error": "Netatmo refused this program command (HTTP 403). No change was confirmed.", "uncertain": False})
+                    raise
+                finally:
+                    clear_cache()
+                if result.get("status") != "ok":
+                    return self.send(502, {"error": "Netatmo did not accept the program command.",
+                                           "uncertain": result.get("status") != "error"})
+                for attempt in range(4):
+                    if attempt:
+                        time.sleep(1)
+                    try:
+                        fresh = schedule_module(api("api/getthermostatsdata", THERMOSTAT_DATA, ttl=0), device_id, module_id)
+                        reported = schedule_program(fresh, program_id)
+                        if action == "activate":
+                            selected = [p.get("program_id") for p in fresh.get("therm_program_list", [])
+                                        if isinstance(p, dict) and p.get("selected") is True]
+                            confirmed = selected == [program_id]
+                        else:
+                            confirmed = (sorted(reported.get("zones", []), key=lambda x: x["id"]) ==
+                                         sorted(zones, key=lambda x: x["id"]) and
+                                         sorted(reported.get("timetable", []), key=lambda x: x["m_offset"]) == timetable)
+                        if confirmed:
+                            return self.send(200, {"ok": True, "confirmed": True})
+                    except (ValueError, KeyError, TypeError, RuntimeError):
+                        pass
+                return self.send(502, {"error": "The command was sent, but the reported program did not confirm it. Reload and check before trying again.", "uncertain": True})
+        except Exception as e:
+            print(f"Program command error: {type(e).__name__}", file=sys.stderr)
+            return self.send(502, {"error": "Could not confirm the program command. Reload and check before trying again.", "uncertain": attempted})
 
     def set_override(self):
         if not self.local_json_request():
