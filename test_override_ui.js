@@ -3,34 +3,44 @@ const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const vm = require("node:vm");
 
-function harness() {
+function harness(options = {}) {
   const html = fs.readFileSync("index.html", "utf8");
   const script = html.match(/<script>([\s\S]*?)<\/script>/)[1]
     .replace(/render\(\);setInterval\(render,300000\);/, "");
   const timers = [], writes = [], reads = [];
-  let reported = 20.5, outdoor = 7.5, outcome = "ok", away = false, manual = true,
-    system = "winter", boost = false, readGate = null, failRead = false;
+  let reported = options.target === undefined ? 20.5 : options.target, outdoor = 7.5, outcome = "ok", away = false, manual = true,
+    system = options.system === undefined ? "winter" : options.system, boost = false, reachable = true, readGate = null, failRead = false, markup = "";
   const element = () => ({
-    disabled: false, hidden: true, textContent: "", innerHTML: "", value: "",
+    disabled: false, hidden: true, textContent: "", innerHTML: "", value: "", attributes: {}, dataset: {},
     addEventListener(event, callback) { this[event] = callback; },
+    setAttribute(name, value) { this.attributes[name] = value; },
+    removeAttribute(name) { delete this.attributes[name]; },
     add() {},
   });
 
   const nodes = {".minus": element(), ".plus": element(), ".resume-schedule": element(),
     ".override-message": element(), ".dial": element(), ".mode-value": element(),
-    ".system-value": element(), ".action-away": element(), ".action-away_resume": element(),
+    ".action-away": element(), ".action-away_resume": element(),
     ".action-winter": element(), ".action-summer": element(), ".action-frost": element(), ".action-boost": element(),
+    ".device-connection": {...element(), classList: {toggle(name, value) { this[name] = value; }}},
     ".heating-label": element(), ".heating-chip": {...element(), classList: {toggle(name, value) { this[name] = value; }}},
     ".mode-chip": {...element(), classList: {toggle(name, value) { this[name] = value; }}}};
+  const temperatureMessage = nodes[".override-message"], modeMessage = element();
+  nodes[".mode-controls .override-message"] = modeMessage;
+  const exposedNodes = new Proxy(nodes, {get(target, key) {
+    return key === ".override-message" && modeMessage.textContent ? modeMessage : target[key];
+  }});
   const controls = {querySelector: selector => nodes[selector]};
   const card = {isConnected: true, querySelector: selector => selector === ".override" ? controls : nodes[selector]};
   const main = {innerHTML: "existing dashboard", append(...children) { this.children = children; }};
   const mini = element(), historyCalls = [];
+  const connection = element(), updated = element();
   const historyCard = {querySelector: selector => selector === ".mini" ? mini : null};
   const document = {
-    getElementById: id => id === "m" ? main : element(),
+    getElementById: id => id === "m" ? main : id === "connection" ? connection : id === "upd" ? updated : element(),
     createElement() {
       return {set innerHTML(html) {
+        markup = html;
         this.children = [...html.matchAll(/<(?:div|details) class="card(?: [^"]*)?"[^>]*>(?:<h3[^>]*>)?([^<]*)/g)]
           .map(match => match[0].includes("thermostat-card") ? card :
             match[1].includes("Last 24 h") ? historyCard : {});
@@ -39,23 +49,23 @@ function harness() {
   };
   const context = vm.createContext({
     document, Hist: {loadChart: (...args) => { historyCalls.push(args); return Promise.resolve({points: [], activity: []}); },
-      chart: () => "<svg>history chart</svg>"},
+      mount: container => { container.innerHTML = "<svg>history chart</svg>"; }},
     Option: class {}, confirm: () => { throw new Error("Unexpected confirmation"); },
     setTimeout: (callback, delay) => timers.push({callback, delay}),
-    fetch: async (url, options) => {
+    fetch: async (url, requestOptions) => {
       if (url === "/api/override") {
-        writes.push(JSON.parse(options.body));
+        writes.push(JSON.parse(requestOptions.body));
         if (outcome === "uncertain") throw new Error("Connection lost");
         if (outcome === "rejected") return {ok: false, status: 409, json: async () => ({error: "Target changed"})};
         const request = writes[writes.length - 1];
         return {ok: true, json: async () => request.action === "set" ?
           ({ok: true, target: 21, endtime: 2000000000}) : ({ok: true, action: request.action})};
       }
-      reads.push({url, options});
+      reads.push({url, options: requestOptions});
       if (failRead) { failRead = false; throw new Error("Connection lost"); }
       const data = {status: "ok", body: {devices: [
         {_id: "d", system_mode: system, setpoint_hwb: {setpoint_activate: boost},
-          outdoor_temperature: {te: outdoor}, modules: [{_id: "m", boiler_status: true, measured: {temperature: 20, setpoint_temp: reported},
+          outdoor_temperature: {te: outdoor}, modules: [{_id: "m", therm_system_mode: options.moduleSystem, reachable, last_therm_seen: 1700000000, boiler_status: true, measured: {temperature: 20, setpoint_temp: reported},
           setpoint_manual: {setpoint_activate: manual && !away}, setpoint_away: {setpoint_activate: away}}]},
       ]}};
       if (readGate) { const gate = readGate; readGate = null; await gate; }
@@ -64,12 +74,13 @@ function harness() {
   });
   vm.runInContext(`${script};globalThis.setup=setupOverride;globalThis.modeFor=modeFor;globalThis.modeClass=modeClass;globalThis.heatingFor=heatingFor;globalThis.dial=dial;globalThis.canResume=canResume;globalThis.scheduleReported=scheduleReported;globalThis.renderDashboard=render;globalThis.renderHelp=help`, context);
   context.setup(card, {_id: "d", system_mode: system, setpoint_hwb: {setpoint_activate: boost}, setpoint_default_duration: 120},
-    {_id: "m", measured: {setpoint_temp: 20.5}, setpoint_away: {setpoint_activate: false}});
-  return {nodes, timers, writes, reads, main, mini, historyCalls, render: context.renderDashboard, help: context.renderHelp, modeFor: context.modeFor, modeClass: context.modeClass, heatingFor: context.heatingFor, dial: context.dial, canResume: context.canResume, scheduleReported: context.scheduleReported, setReported(value) { reported = value; },
+    {_id: "m", therm_system_mode: options.moduleSystem, measured: {setpoint_temp: reported}, setpoint_away: {setpoint_activate: false}});
+  return {nodes: exposedNodes, temperatureMessage, modeMessage, timers, writes, reads, main, mini, connection, updated, historyCalls, render: context.renderDashboard, help: context.renderHelp, modeFor: context.modeFor, modeClass: context.modeClass, heatingFor: context.heatingFor, dial: context.dial, canResume: context.canResume, scheduleReported: context.scheduleReported, setReported(value) { reported = value; },
     holdNextRead() { let release; readGate = new Promise(resolve => { release = resolve; }); return release; },
     failNextRead() { failRead = true; },
     setOutcome(value) { outcome = value; }, setAway(value) { away = value; }, setManual(value) { manual = value; },
-    setOutdoor(value) { outdoor = value; }, setSystem(value) { system = value; }, setBoost(value) { boost = value; }};
+    setOutdoor(value) { outdoor = value; }, setSystem(value) { system = value; }, setBoost(value) { boost = value; },
+    setReachable(value) { reachable = value; }, markup() { return markup; }};
 }
 
 test("help tooltips use hover and keyboard focus rather than click toggles", () => {
@@ -92,18 +103,31 @@ test("dashboard retains the history chart without the program card", async () =>
   assert.equal(h.main.children.length, 3);
   assert.deepEqual(h.historyCalls[0].slice(0, 2), ["d", "m"]);
   assert.equal(h.mini.innerHTML, "<svg>history chart</svg>");
+  assert.doesNotMatch(h.markup(), /class="system-value"/);
   assert.match(fs.readFileSync("index.html", "utf8"), /<a href="\/program">Program<\/a>/);
+});
+
+test("system controls highlight the module's mode when the device mode is missing", async () => {
+  const h = harness({system: null, moduleSystem: "summer"});
+  await h.render();
+  assert.equal(h.nodes[".action-summer"].attributes["aria-pressed"], "true");
+  assert.equal(h.nodes[".action-summer"].disabled, true);
 });
 
 test("away mode and return to schedule wait for reported status", async () => {
   const h = harness();
+  assert.equal(h.nodes[".action-away"].attributes["aria-pressed"], "false");
   await h.nodes[".action-away"].click();
   assert.equal(h.writes[0].action, "away");
+  assert.equal(h.nodes[".override-message"].dataset.state, "pending");
+  assert.equal(h.nodes[".action-away"].attributes["aria-pressed"], "false");
   await h.timers.shift().callback();
   assert.equal(h.nodes[".action-away"].disabled, true);
   h.setAway(true);
   await h.timers.shift().callback();
   assert.equal(h.nodes[".mode-value"].textContent, "Away");
+  assert.equal(h.nodes[".override-message"].dataset.state, "confirmed");
+  assert.equal(h.nodes[".action-away"].attributes["aria-pressed"], "true");
   assert.equal(h.nodes[".action-away_resume"].hidden, false);
   await h.nodes[".action-away_resume"].click();
   assert.equal(h.writes[1].action, "away_resume");
@@ -113,6 +137,43 @@ test("away mode and return to schedule wait for reported status", async () => {
   assert.equal(h.nodes[".mode-value"].textContent, "Schedule");
   assert.equal(h.nodes[".mode-chip"].classList["mode-schedule"], true);
   assert.equal(h.nodes[".mode-chip"].classList["mode-away"], false);
+});
+
+test("a failed refresh keeps previous dashboard data and reports a service problem", async () => {
+  const h = harness();
+  await h.render();
+  const children = h.main.children;
+  assert.match(h.updated.textContent, /^Checked /);
+  h.failNextRead();
+  await h.render();
+  assert.equal(h.main.children, children);
+  assert.equal(h.connection.hidden, false);
+  assert.match(h.connection.textContent, /last available data.*not necessarily.*offline/);
+  await h.render();
+  assert.equal(h.connection.hidden, true);
+});
+
+test("thermostat connection warning is based on reported reachability", async () => {
+  const h = harness();
+  await h.nodes[".plus"].click();
+  h.setReported(21);
+  h.setReachable(false);
+  await h.timers.shift().callback();
+  assert.match(h.nodes[".device-connection"].textContent, /Thermostat reported unreachable · Last seen /);
+  assert.equal(h.nodes[".device-connection"].classList.unreachable, true);
+  assert.equal(h.connection.hidden, true);
+});
+
+test("temperature and mode commands show feedback beside their own controls", async () => {
+  const h = harness();
+  await h.nodes[".plus"].click();
+  assert.match(h.temperatureMessage.textContent, /Waiting/);
+  assert.equal(h.modeMessage.textContent, "");
+  h.setReported(21);
+  await h.timers.shift().callback();
+  await h.nodes[".action-summer"].click();
+  assert.equal(h.temperatureMessage.textContent, "");
+  assert.match(h.modeMessage.textContent, /Waiting/);
 });
 
 test("system modes and hot water boost are confirmed by fresh status", async () => {
@@ -125,7 +186,7 @@ test("system modes and hot water boost are confirmed by fresh status", async () 
     h.setSystem(mode);
     h.setManual(false);
     await h.timers.shift().callback();
-    assert.equal(h.nodes[".system-value"].textContent, mode);
+    assert.equal(h.nodes[`.action-${action}`].attributes["aria-pressed"], "true");
   }
   await h.nodes[".action-boost"].click();
   assert.equal(h.writes.at(-1).action, "boost_on");
@@ -140,14 +201,47 @@ test("system modes and hot water boost are confirmed by fresh status", async () 
   assert.equal(h.writes.length, 5);
 });
 
+test("summer mode hides the target on confirmation and restores it in winter", async () => {
+  const h = harness();
+  await h.nodes[".action-summer"].click();
+  h.setSystem("summer");
+  await h.timers.shift().callback();
+  assert.match(h.nodes[".dial"].innerHTML, /TARGET –<\/text>/);
+  assert.doesNotMatch(h.nodes[".dial"].innerHTML, /<circle/);
+  assert.equal(h.nodes[".plus"].disabled, true);
+  await h.nodes[".plus"].click();
+  assert.equal(h.writes.length, 1);
+  await h.nodes[".action-winter"].click();
+  h.setSystem("winter");
+  h.setManual(false);
+  await h.timers.shift().callback();
+  assert.match(h.nodes[".dial"].innerHTML, /TARGET 20\.5°<\/text>/);
+  assert.equal(h.nodes[".plus"].disabled, false);
+});
+
+test("refresh in summer hides even a reported target without an unavailable warning", async () => {
+  const h = harness({system: "summer", target: 20.5});
+  await h.render();
+  const dial = h.markup().match(/<div class="dial">([\s\S]*?)<\/div>/)[1];
+  assert.match(dial, /TARGET –<\/text>/);
+  assert.doesNotMatch(dial, /<circle/);
+  assert.equal(h.nodes[".plus"].disabled, true);
+  const missing = harness({system: "summer", target: null});
+  await missing.render();
+  assert.equal(missing.temperatureMessage.textContent, "");
+  const winter = harness({target: null});
+  assert.match(winter.temperatureMessage.textContent, /Current target unavailable/);
+});
+
 test("a rejected mode change reloads reported state without resending", async () => {
   const h = harness();
   h.setOutcome("rejected");
   await h.nodes[".action-summer"].click();
   assert.equal(h.nodes[".action-summer"].disabled, true);
   await h.timers.shift().callback();
-  assert.equal(h.nodes[".system-value"].textContent, "winter");
+  assert.equal(h.nodes[".action-winter"].attributes["aria-pressed"], "true");
   assert.match(h.nodes[".override-message"].textContent, /Target changed/);
+  assert.equal(h.nodes[".override-message"].dataset.state, "error");
   assert.equal(h.nodes[".action-summer"].disabled, false);
   assert.equal(h.writes.length, 1);
 });

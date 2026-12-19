@@ -45,6 +45,32 @@ const Hist = {
       activity: activity.status === "fulfilled" ? activity.value : [],
       activityError: activity.status === "rejected" ? (activity.reason?.message || String(activity.reason)) : null};
   },
+  mount(container, data, options = {}) {
+    const state = {
+      showMeasured: options.showMeasured !== false,
+      showTarget: options.showTarget !== false,
+      showActivity: options.showActivity !== false,
+    };
+    const draw = (focusKey = null, animateActivity = true) => {
+      container.innerHTML = this.chart(data.points, {...data, ...options, ...state, animateActivity});
+      for (const button of container.querySelectorAll(".legend-toggle")) {
+        button.addEventListener("click", () => {
+          const key = button.dataset.series;
+          state[key] = !state[key];
+          options.onToggle?.(key, state[key]);
+          draw(key, key === "showActivity" && state.showActivity);
+        });
+      }
+      const readout = container.querySelector(".history-readout");
+      for (const sample of container.querySelectorAll(".chart-sample")) {
+        const show = () => { readout.textContent = sample.querySelector("title").textContent; };
+        sample.addEventListener("mouseenter", show);
+        sample.addEventListener("focus", show);
+      }
+      if (focusKey) container.querySelector(`[data-series="${focusKey}"]`)?.focus();
+    };
+    draw();
+  },
   chart(pts, o = {}) {
     if (!pts.length) return "No data for this period.";
     const validActivity = (o.activity || []).filter(p =>
@@ -74,7 +100,17 @@ const Hist = {
     const span = t1 - t0, fmt = ts => new Date(ts * 1000).toLocaleString([], span > 3 * 86400 ? {day: "2-digit", month: "short", year: span > 300 * 86400 ? "2-digit" : undefined} : {weekday: "short", hour: "2-digit", minute: "2-digit"});
     let xl = "";
     for (let i = 0; i <= 5; i++) { const ts = t0 + span * i / 5; xl += `<text x="${x(ts)}" y="${H - 6}" text-anchor="${i == 0 ? "start" : i == 5 ? "end" : "middle"}" font-size="11" fill="var(--mut)">${fmt(ts)}</text>`; }
-    const tip = pts.map(p => `<circle cx="${x(p.t).toFixed(1)}" cy="${y(p.temp ?? p.sp).toFixed(1)}" r="5" fill="transparent"><title>${new Date(p.t * 1000).toLocaleString()}\nTemp ${p.temp ?? "–"}°C  Target ${p.sp ?? "–"}°C</title></circle>`).join("");
+    const showMeasured = o.showMeasured !== false, showTarget = o.showTarget !== false;
+    const temperatureTip = p => [
+      showMeasured ? `Measured ${Number.isFinite(p.temp) ? p.temp : "–"}°C` : "",
+      showTarget ? `Target ${Number.isFinite(p.sp) ? p.sp : "–"}°C` : "",
+    ].filter(Boolean).join(" · ");
+    const tip = pts.filter(p => (showMeasured && Number.isFinite(p.temp)) || (showTarget && Number.isFinite(p.sp))).map(p => {
+      const activity = visibleActivity.find(a => a.t <= p.t && p.t < a.t + a.duration);
+      const activityText = activity ? `\nHeating activity ${((100 * activity.on) / (activity.on + activity.off)).toFixed(1)}%` : "";
+      const value = showMeasured && Number.isFinite(p.temp) ? p.temp : p.sp;
+      return `<circle class="chart-sample" ${pts.length <= 100 ? 'tabindex="0"' : ""} cx="${x(p.t).toFixed(1)}" cy="${y(value).toFixed(1)}" r="7" fill="transparent"><title>${new Date(p.t * 1000).toLocaleString()}\n${temperatureTip(p)}${activityText}</title></circle>`;
+    }).join("");
     const bars = visibleActivity.map(p => {
       const start = Math.max(p.t, t0), stop = Math.min(p.t + p.duration, t1, o.to ?? Infinity);
       if (stop <= start) return "";
@@ -82,17 +118,19 @@ const Hist = {
       const percent = 100 * p.on / (p.on + p.off), onHeight = plotHeight * percent / 100;
       const title = `${new Date(start * 1000).toLocaleString()} – ${new Date(stop * 1000).toLocaleString()}\nBoiler on ${percent.toFixed(1)}%, off ${(100 - percent).toFixed(1)}%`;
       const zeroMarker = percent === 0 ? `<rect x="${x(start).toFixed(2)}" y="${tempBottom - 2}" width="${barWidth.toFixed(2)}" height="2" fill="var(--activity)" pointer-events="none"/>` : "";
-      return `<g class="activity-bar"><title>${title}</title><rect x="${x(start).toFixed(2)}" y="${T}" width="${barWidth.toFixed(2)}" height="${plotHeight}" fill="transparent"/><rect class="activity-fill" x="${x(start).toFixed(2)}" y="${(tempBottom - onHeight).toFixed(2)}" width="${barWidth.toFixed(2)}" height="${onHeight.toFixed(2)}" fill="var(--activity)" fill-opacity=".55" pointer-events="none"/>${zeroMarker}</g>`;
+      return `<g class="activity-bar chart-sample" ${visibleActivity.length <= 100 ? 'tabindex="0"' : ""}><title>${title}</title><rect x="${x(start).toFixed(2)}" y="${T}" width="${barWidth.toFixed(2)}" height="${plotHeight}" fill="transparent"/><rect class="activity-fill${o.animateActivity === false ? " no-animation" : ""}" x="${x(start).toFixed(2)}" y="${(tempBottom - onHeight).toFixed(2)}" width="${barWidth.toFixed(2)}" height="${onHeight.toFixed(2)}" fill="var(--activity)" fill-opacity=".55" pointer-events="none"/>${zeroMarker}</g>`;
     }).join("");
     const axis = visibleActivity.length ? [0, 50, 100].map(p =>
       `<text x="${W - R + 6}" y="${T + plotHeight * (1 - p / 100) + 4}" text-anchor="start" font-size="10" fill="var(--mut)">${p}%</text>`).join("") : "";
     const escape = s => String(s).replace(/[&<>]/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;"}[c]));
     const activityNote = o.activityError ? `Boiler activity unavailable: ${escape(o.activityError)}` :
       !validActivity.length ? "No boiler activity data for this period." : "";
+    const toggle = (key, label, color, visible) => `<button type="button" class="legend-toggle" data-series="${key}" aria-pressed="${visible}"><i style="background:var(--${color})"></i>${label}</button>`;
     return `<svg viewBox="0 0 ${W} ${H}" width="100%">${grid}${xl}${axis}${bars}
-      <path d="${line("sp")}" stroke="var(--acc)" stroke-width="2" fill="none" stroke-dasharray="5 4"/>
-      <path d="${line("temp")}" stroke="var(--cool)" stroke-width="2.5" fill="none"/>${pts.length < 600 ? tip : ""}</svg>
-      <div class="legend"><span><i style="background:var(--cool)"></i>Measured</span><span><i style="background:var(--acc)"></i>Target</span><span>${pts.length} points</span>${visibleActivity.length ? '<span><i style="background:var(--activity)"></i>Heating activity</span>' : ""}</div>
+      ${o.showTarget === false ? "" : `<path d="${line("sp")}" stroke="var(--acc)" stroke-width="2" fill="none" stroke-dasharray="5 4"/>`}
+      ${o.showMeasured === false ? "" : `<path d="${line("temp")}" stroke="var(--cool)" stroke-width="2.5" fill="none"/>`}${tip}</svg>
+      <div class="legend">${toggle("showMeasured", "Measured", "cool", o.showMeasured !== false)}${toggle("showTarget", "Target", "acc", o.showTarget !== false)}${validActivity.length ? toggle("showActivity", "Heating activity", "activity", showActivity) : ""}<span>${pts.length} points</span></div>
+      <div class="history-readout" aria-live="polite">Hover over the graph to see values.</div>
       <div class="history-note">${!showActivity ? "" : visibleActivity.length ? "Boiler on percentage uses reported on/off time; the remainder is off. Activity may include hot water." : activityNote}</div>`;
   },
 };

@@ -32,6 +32,7 @@
 <script>
 const $=i=>document.getElementById(i),q=new URLSearchParams(location.search);
 let dev=q.get("device_id"),mod=q.get("module_id"),chartRequest=0,chartData=null;
+const chartOptions={showMeasured:true,showTarget:true};
 const esc=s=>String(s??"").replace(/[&<>]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;"}[c]));
 $("range").onchange=()=>$("cust").style.display=$("range").value=="custom"?"":"none";
 async function init(){
@@ -48,7 +49,11 @@ async function init(){
 function sel(){[dev,mod]=$("mod").value.split("|")}
 $("mod").onchange=()=>{sel();go()};
 function showChart(){
-  if(chartData)$("chart").innerHTML=Hist.chart(chartData.points,{...chartData,showActivity:$("show-activity").checked});
+  if(chartData)Hist.mount($("chart"),chartData,{...chartOptions,showActivity:$("show-activity").checked,
+    onToggle(key,value){
+      if(key==="showActivity")$("show-activity").checked=value;
+      else chartOptions[key]=value;
+    }});
 }
 $("show-activity").onchange=showChart;
 async function go(){

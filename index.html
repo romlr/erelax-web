@@ -4,6 +4,7 @@
 <link rel="stylesheet" href="/style.css">
 <script src="/theme.js"></script>
 <header><b>🔥 Vaillant eRELAX</b><nav><a class="on" href="/">Dashboard</a><a href="/history">History</a><a href="/program">Program</a><a href="/setup">Setup</a><span id="upd" class="k"></span><button id="theme-toggle" class="theme-toggle" type="button">☀ Light mode</button></nav></header>
+<div id="connection" class="connection-warning" role="status" hidden></div>
 <main id="m"><div class="card">Loading…</div></main>
 <script src="/history.js"></script>
 <script>
@@ -54,6 +55,20 @@ function heatingFor(module) {
 }
 const heatingLabel = heating => heating === true ? "🔥 Heating" : heating === false ? "Idle" : "Status unavailable";
 const outdoorFor = device => device.outdoor_temperature?.te ?? device.outdoor_temperature?.temperature;
+const summerMode = (device, module) => (device.system_mode || module.therm_system_mode) === "summer";
+function deviceConnection(module) {
+  const state = module.reachable === true ? "Thermostat reachable" :
+    module.reachable === false ? "Thermostat reported unreachable" : "Thermostat connection not reported";
+  const seen = module.last_therm_seen;
+  const date = typeof seen === "number" && seen > 0 ? new Date(seen * 1000) : null;
+  return state + (date && Number.isFinite(date.getTime()) ? ` · Last seen ${date.toLocaleString()}` : "");
+}
+function statusReceived(status) {
+  const date = typeof status.time_server === "number" ? new Date(status.time_server * 1000) : null;
+  const source = date && Number.isFinite(date.getTime()) ? ` · Service data ${date.toLocaleString()}` : "";
+  document.getElementById("upd").textContent = `Checked ${new Date().toLocaleTimeString()}${source}`;
+  document.getElementById("connection").hidden = true;
+}
 function actionReported(action, module, device) {
   if (action === "away") return module.setpoint_away?.setpoint_activate === true;
   if (action === "away_resume" || action === "resume") return scheduleReported(module);
@@ -71,7 +86,9 @@ const scheduleSyncs = new Set();
 function setupOverride(card, device, module) {
   const controls = card.querySelector(".override");
   const minus = controls.querySelector(".minus"), plus = controls.querySelector(".plus");
-  const message = controls.querySelector(".override-message"), resume = card.querySelector(".resume-schedule");
+  const temperatureMessage = controls.querySelector(".override-message");
+  const modeMessage = card.querySelector(".mode-controls .override-message"), resume = card.querySelector(".resume-schedule");
+  let message = temperatureMessage;
   const actions = Object.fromEntries(["away", "away_resume", "winter", "summer", "frost", "boost"]
     .map(name => [name, card.querySelector(`.action-${name}`)]));
   let currentModule = module;
@@ -80,24 +97,36 @@ function setupOverride(card, device, module) {
   let pendingAction = null, pendingTarget = null, pendingEndtime = null, pendingMode = null, failureMessage = "";
   let scheduleSyncGeneration = 0;
   const available = typeof target === "number" && Number.isFinite(target);
+  function showMessage(text, state = "pending") {
+    message.textContent = text;
+    message.dataset.state = state;
+  }
+  function setPressed(button, value) {
+    if (typeof value === "boolean") button.setAttribute("aria-pressed", String(value));
+    else button.removeAttribute("aria-pressed");
+  }
   function updateButtons() {
-    minus.disabled = !Number.isFinite(target) || target - 0.5 < 5 || target - 0.5 > 30 || applyingOverride || awaitingConfirmation;
-    plus.disabled = !Number.isFinite(target) || target + 0.5 < 5 || target + 0.5 > 30 || applyingOverride || awaitingConfirmation;
+    minus.disabled = summerMode(currentDevice, currentModule) || !Number.isFinite(target) || target - 0.5 < 5 || target - 0.5 > 30 || applyingOverride || awaitingConfirmation;
+    plus.disabled = summerMode(currentDevice, currentModule) || !Number.isFinite(target) || target + 0.5 < 5 || target + 0.5 > 30 || applyingOverride || awaitingConfirmation;
     resume.hidden = !canResume(currentModule);
     resume.disabled = applyingOverride || awaitingConfirmation;
     const busy = applyingOverride || awaitingConfirmation;
     const away = currentModule.setpoint_away?.setpoint_activate;
-    actions.away.hidden = away === true;
     actions.away_resume.hidden = away !== true;
     actions.away.disabled = busy || typeof away !== "boolean" || away;
     actions.away_resume.disabled = busy || away !== true;
-    for (const [name, mode] of [["winter", "winter"], ["summer", "summer"], ["frost", "frostguard"]])
-      actions[name].disabled = busy || (currentDevice.system_mode === mode && !(name === "winter" && away === true));
+    setPressed(actions.away, away);
+    const systemMode = currentDevice.system_mode || currentModule.therm_system_mode;
+    for (const [name, mode] of [["winter", "winter"], ["summer", "summer"], ["frost", "frostguard"]]) {
+      actions[name].disabled = busy || (systemMode === mode && !(name === "winter" && away === true));
+      setPressed(actions[name], ["winter", "summer", "frostguard"].includes(systemMode) ? systemMode === mode : null);
+    }
     const boost = currentDevice.setpoint_hwb?.setpoint_activate;
     actions.boost.textContent = boost === true ? "Stop hot water boost" : "Hot water boost";
     actions.boost.disabled = busy || typeof boost !== "boolean";
+    setPressed(actions.boost, boost);
   }
-  if (!available) message.textContent = "Current target unavailable; adjustment disabled.";
+  if (!available && !summerMode(device, module)) showMessage("Current target unavailable; adjustment disabled.", "error");
   updateButtons();
   const delays = [2000, 4000, 8000, 12000, 16000, 30000, 60000];
   function applyReportedStatus(reportedModule, reportedDevice) {
@@ -105,11 +134,12 @@ function setupOverride(card, device, module) {
     currentDevice = reportedDevice;
     target = reportedModule.measured?.setpoint_temp;
     const heating = heatingFor(reportedModule);
-    card.querySelector(".dial").innerHTML = dial(reportedModule.measured?.temperature, target, heating, outdoorFor(reportedDevice));
+    card.querySelector(".dial").innerHTML = dial(reportedModule.measured?.temperature, summerMode(reportedDevice, reportedModule) ? null : target, heating, outdoorFor(reportedDevice));
     card.querySelector(".heating-label").textContent = heatingLabel(heating);
     card.querySelector(".heating-chip").classList.toggle("on-heat", heating === true);
     card.querySelector(".mode-value").textContent = modeFor(reportedModule);
-    card.querySelector(".system-value").textContent = reportedDevice.system_mode || reportedModule.therm_system_mode || "–";
+    card.querySelector(".device-connection").textContent = deviceConnection(reportedModule);
+    card.querySelector(".device-connection").classList.toggle("unreachable", reportedModule.reachable === false);
     const modeChip = card.querySelector(".mode-chip"), mode = modeClass(reportedModule);
     for (const name of ["mode-manual", "mode-away", "mode-mixed", "mode-schedule"]) modeChip.classList.toggle(name, name === mode);
     updateButtons();
@@ -128,25 +158,26 @@ function setupOverride(card, device, module) {
         return;
       }
       if (status.status !== "ok") throw new Error("Status unavailable.");
+      statusReceived(status);
       const matches = (status.body?.devices || []).filter(d => d._id === device._id)
         .flatMap(d => (d.modules || []).filter(m => m._id === module._id).map(m => ({device:d, module:m})));
       if (matches.length !== 1 || !Number.isFinite(matches[0].module.measured?.setpoint_temp)) throw new Error("Target unavailable.");
       applyReportedStatus(matches[0].module, matches[0].device);
       if (!scheduleReported(matches[0].module)) {
-        message.textContent = `Thermostat reports ${modeFor(matches[0].module)} mode.`;
+        showMessage(`Thermostat reports ${modeFor(matches[0].module)} mode.`, "confirmed");
         scheduleSyncs.delete(card);
         return;
       }
-      message.textContent = `Thermostat reports schedule mode; target ${target.toFixed(1)}°C.`;
+      showMessage(`Thermostat reports schedule mode; target ${target.toFixed(1)}°C.`, "confirmed");
     } catch (error) {
       if (generation !== scheduleSyncGeneration) return;
       if (card.isConnected === false) {
         scheduleSyncs.delete(card);
         return;
       }
-      message.textContent = attempt + 1 < delays.length ?
+      showMessage(attempt + 1 < delays.length ?
         "Could not refresh the scheduled target; checking again automatically." :
-        "Could not refresh the scheduled target; the dashboard will check again later.";
+        "Could not refresh the scheduled target; the dashboard will check again later.", "error");
     }
     if (generation === scheduleSyncGeneration && attempt + 1 < delays.length)
       setTimeout(() => syncScheduledTarget(attempt + 1, generation), delays[attempt + 1]);
@@ -157,6 +188,7 @@ function setupOverride(card, device, module) {
     try {
       const status = await j("/api/status?fresh=1");
       if (status.status !== "ok") throw new Error("Status unavailable.");
+      statusReceived(status);
       const matches = (status.body?.devices || []).filter(d => d._id === device._id)
         .flatMap(d => (d.modules || []).filter(m => m._id === module._id).map(m => ({device:d, module:m})));
       const reported = matches.length === 1 ? matches[0].module.measured?.setpoint_temp : null;
@@ -168,16 +200,16 @@ function setupOverride(card, device, module) {
         const syncSchedule = pendingMode === "confirm" && ["resume", "away_resume", "winter"].includes(pendingAction);
         applyReportedStatus(matches[0].module, matches[0].device);
         if (pendingMode === "resync") {
-          message.textContent = Number.isFinite(target) ?
-            `${failureMessage} Thermostat reports ${target.toFixed(1)}°C.` : `${failureMessage} Thermostat status updated.`;
+          showMessage(Number.isFinite(target) ?
+            `${failureMessage} Thermostat reports ${target.toFixed(1)}°C.` : `${failureMessage} Thermostat status updated.`, "error");
         } else if (syncSchedule) {
-          message.textContent = "Thermostat reports schedule mode. Updating the target automatically.";
+          showMessage("Thermostat reports schedule mode. Updating the target automatically.", "confirmed");
         } else if (pendingAction === "set") {
           const end = pendingEndtime == null ? "The override duration could not be confirmed." :
             `Override requested until ${new Date(pendingEndtime * 1000).toLocaleTimeString([], {hour:"2-digit",minute:"2-digit"})}.`;
-          message.textContent = `Thermostat reports ${target.toFixed(1)}°C. ${end}`;
+          showMessage(`Thermostat reports ${target.toFixed(1)}°C. ${end}`, "confirmed");
         } else {
-          message.textContent = "Thermostat reports the requested mode.";
+          showMessage("Thermostat reports the requested mode.", "confirmed");
         }
         pendingAction = null;
         awaitingConfirmation = false;
@@ -189,29 +221,33 @@ function setupOverride(card, device, module) {
         }
         return;
       }
-      message.textContent = pendingMode === "resync" ? `${failureMessage} Waiting for current thermostat status.` :
+      showMessage(pendingMode === "resync" ? `${failureMessage} Waiting for current thermostat status.` :
         pendingAction === "set" ?
           `Waiting for the thermostat to report ${pendingTarget.toFixed(1)}°C. Checking automatically; please don't send the command again.` :
         ["resume", "away_resume"].includes(pendingAction) ?
           "Waiting for the thermostat to report schedule mode. Checking automatically." :
-          "Waiting for the thermostat to report the requested mode. Checking automatically.";
+          "Waiting for the thermostat to report the requested mode. Checking automatically.", pendingMode === "resync" ? "error" : "pending");
     } catch (error) {
-      message.textContent = "Could not check the thermostat yet. Retrying automatically; please don't send the command again.";
+      showMessage("Could not check the thermostat yet. Retrying automatically; please don't send the command again.", "error");
     }
     if (pendingAction !== null) setTimeout(() => checkStatus(attempt + 1), delays[Math.min(attempt + 1, delays.length - 1)]);
   }
   async function change(action, delta = 0) {
     if (applyingOverride || awaitingConfirmation ||
-        (action === "set" ? !Number.isFinite(target) :
+        (action === "set" ? summerMode(currentDevice, currentModule) || !Number.isFinite(target) :
           action === "resume" ? !canResume(currentModule) :
           actions[action.startsWith("boost_") ? "boost" : action]?.disabled !== false)) return;
     scheduleSyncGeneration++;
     dashboardRevision++;
     scheduleSyncs.delete(card);
+    message = action === "set" ? temperatureMessage : modeMessage;
+    const otherMessage = message === temperatureMessage ? modeMessage : temperatureMessage;
+    otherMessage.textContent = "";
+    delete otherMessage.dataset.state;
     const next = action === "set" ? target + delta : null;
     applyingOverride = true;
     updateButtons();
-    message.textContent = action === "set" ? "Sending override…" : "Sending request…";
+    showMessage(action === "set" ? "Sending override…" : "Sending request…");
     try {
       const body = {action, device_id:device._id, module_id:module._id};
       if (action === "set") Object.assign(body, {delta, expected_target:target});
@@ -230,11 +266,11 @@ function setupOverride(card, device, module) {
       pendingEndtime = action === "set" ? result.endtime : null;
       pendingMode = "confirm";
       awaitingConfirmation = true;
-      message.textContent = action === "set" ?
+      showMessage(action === "set" ?
         `Request accepted. Waiting for the thermostat to report ${pendingTarget.toFixed(1)}°C; please don't send it again.` :
         ["resume", "away_resume"].includes(action) ?
           "Request accepted. Waiting for the thermostat to report schedule mode." :
-          "Request accepted. Waiting for the thermostat to report the requested mode.";
+          "Request accepted. Waiting for the thermostat to report the requested mode.");
       setTimeout(() => checkStatus(0), delays[0]);
     } catch (error) {
       pendingAction = action;
@@ -243,7 +279,7 @@ function setupOverride(card, device, module) {
       pendingMode = error.definite ? "resync" : "confirm";
       failureMessage = error.message || "Connection error.";
       awaitingConfirmation = true;
-      message.textContent = `${failureMessage} Checking thermostat status automatically; please don't send the command again.`;
+      showMessage(`${failureMessage} Checking thermostat status automatically; please don't send the command again.`, "error");
       setTimeout(() => checkStatus(0), delays[0]);
     } finally {
       applyingOverride = false;
@@ -280,37 +316,47 @@ async function render(fresh = false){
     if (applyingOverride || awaitingConfirmation || scheduleSyncs.size) return;
     const s=await j(fresh ? "/api/status?fresh=1" : "/api/status"),devs=(s.body&&s.body.devices)||[];
     if (applyingOverride || awaitingConfirmation || scheduleSyncs.size || revision !== dashboardRevision) return;
+    if (s.status !== "ok") throw new Error("Status unavailable.");
     m.innerHTML="";
     for(const d of devs)for(const mod of d.modules||[]){
       const me=mod.measured||{};
       const heating=heatingFor(mod),out=outdoorFor(d);
       const hl=`/history?device_id=${encodeURIComponent(d._id)}&module_id=${encodeURIComponent(mod._id)}`;
       const w=document.createElement("div");
-      w.innerHTML=`<div class="card thermostat-card"><div class="battery">Battery <b>${mod.battery_percent == null ? "–" : esc(mod.battery_percent)+"%"}</b> ${help("battery","The thermostat's reported battery percentage. A dash means no value was provided.")}</div><div class="top"><div><div class="dial">${dial(me.temperature,me.setpoint_temp,heating,out)}</div><div class="dial-help">Temperature dial ${help("temperature dial","The large number is the measured room temperature. The target is the requested temperature, also shown by the white marker. The coloured arc shows the measured temperature. Outdoor temperature is shown below the heating icon when available.")}</div>
+      w.innerHTML=`<div class="card thermostat-card"><div class="battery">Battery <b>${mod.battery_percent == null ? "–" : esc(mod.battery_percent)+"%"}</b> ${help("battery","The thermostat's reported battery percentage. A dash means no value was provided.")}</div><div class="top"><div><div class="dial">${dial(me.temperature,summerMode(d,mod) ? null : me.setpoint_temp,heating,out)}</div><div class="dial-help">Temperature dial ${help("temperature dial","The large number is the measured room temperature. The target is the requested temperature, also shown by the white marker. The coloured arc shows the measured temperature. Outdoor temperature is shown below the heating icon when available.")}</div>
         <div class="override"><div class="override-controls"><button type="button" class="sec minus" aria-label="Decrease target by 0.5 degrees">−</button><button type="button" class="sec plus" aria-label="Increase target by 0.5 degrees">+</button></div><div class="override-message" role="status" aria-live="polite"></div></div></div><div>
         <h2 style="margin:0">${esc(mod.module_name||"Thermostat")}</h2>
         <div class="k">${esc(d._id)} / ${esc(mod._id)} ${help("device identifiers","Identifiers for the gateway and thermostat module, in that order. They can help distinguish devices when troubleshooting.")}</div>
+        <div class="device-connection ${mod.reachable === false ? "unreachable" : ""}">${esc(deviceConnection(mod))}</div>
         <div class="chips"><div class="chip heating-chip ${heating===true?"on-heat":""}"><span class="heating-label">${heatingLabel(heating)}</span> ${help("heating status","The boiler activity reported by the thermostat. Status unavailable means no usable value was reported.")}</div>
-          <div class="chip mode-chip ${modeClass(mod)}">Mode <b class="mode-value">${esc(modeFor(mod))}</b> ${help("mode","The thermostat's reported mode: schedule, away or a temporary manual override.")} <button type="button" class="sec resume-schedule" hidden>Return to schedule</button></div>
-          <div class="chip">System <b class="system-value">${esc(d.system_mode||mod.therm_system_mode||"–")}</b> ${help("system mode","The heating system's operating mode, such as winter, summer or frost protection, when reported by the device.")}</div></div>
+          <div class="chip mode-chip ${modeClass(mod)}">Mode <b class="mode-value">${esc(modeFor(mod))}</b> ${help("mode","The thermostat's reported mode: schedule, away or a temporary manual override.")} <button type="button" class="sec resume-schedule" hidden>Return to schedule</button></div></div>
         <div class="mode-controls">
           <div class="mode-note">Heating controls ${help("heating controls","Away and system modes apply to the whole home. Winter and End away return to the heating schedule. Hot water boost is available only if reported by your boiler. Away enables heating in away mode; Summer is hot water only.")}</div>
-          <button type="button" class="sec action-away">Away</button><button type="button" class="sec action-away_resume" hidden>End away</button>
-          <button type="button" class="sec action-winter">Winter</button><button type="button" class="sec action-summer">Summer</button>
-          <button type="button" class="sec action-frost">Frost protection</button><button type="button" class="sec action-boost">Hot water boost</button>
+          <div class="control-group"><div class="control-group-label">Presence</div><div class="control-buttons"><button type="button" class="sec action-away">Away</button><button type="button" class="sec action-away_resume" hidden>End away</button></div></div>
+          <div class="control-group"><div class="control-group-label">System</div><div class="control-buttons"><button type="button" class="sec action-winter">Winter</button><button type="button" class="sec action-summer">Summer</button><button type="button" class="sec action-frost">Frost protection</button></div></div>
+          <div class="control-group"><div class="control-group-label">Hot water</div><div class="control-buttons"><button type="button" class="sec action-boost">Hot water boost</button></div></div>
+          <div class="override-message" role="status" aria-live="polite"></div>
         </div>
         </div></div></div>
-      <div class="card"><h3 style="margin-top:0">Last 24 h ${help("last 24 hours","Temperature history over the last 24 hours. Blue is measured temperature; dashed orange is the target. The bars show the percentage of time the boiler was on or off, including hot water. Open full history to choose another period.")} <a href="${hl}" style="font-size:13px">full history →</a></h3><div class="mini k">loading…</div></div>
+      <div class="card"><h3 style="margin-top:0">Last 24 h ${help("last 24 hours","Temperature history over the last 24 hours. Blue is measured temperature; dashed orange is the target. The bars show the percentage of time the boiler was on or off, including hot water. Open full history to choose another period.")} <a href="${hl}" style="font-size:13px">full history →</a></h3><div class="mini">loading…</div></div>
       <details class="card"><summary>Raw JSON</summary><p class="k">The unprocessed device data returned by the service. It can contain identifiers; take care when sharing it.</p><pre>${esc(JSON.stringify({device:{...d,modules:undefined},module:mod},null,1))}</pre></details>`;
       const els=[...w.children];m.append(...els);
       setupOverride(els[0],d,mod);
       const mini=els[1].querySelector(".mini");
       const now=Math.floor(Date.now()/1000);
-      Hist.loadChart(d._id,mod._id,now-86400,now,"30min").then(data=>mini.innerHTML=Hist.chart(data.points,{...data,h:200})).catch(e=>mini.textContent=e);
+      Hist.loadChart(d._id,mod._id,now-86400,now,"30min").then(data=>Hist.mount(mini,data,{h:200})).catch(e=>mini.textContent=e);
     }
     if(!devs.length)m.innerHTML='<div class="card">No device found.</div>';
-    document.getElementById("upd").textContent="Updated "+new Date().toLocaleTimeString();
-  }catch(e){if(!applyingOverride && !awaitingConfirmation && !scheduleSyncs.size && revision === dashboardRevision)m.innerHTML=`<div class="card err">${esc(e)}<br><br><a href="/setup">→ Open the setup guide</a></div>`}
+    statusReceived(s);
+    hasDashboard = true;
+  }catch(e){if(!applyingOverride && !awaitingConfirmation && !scheduleSyncs.size && revision === dashboardRevision){
+    if(hasDashboard){
+      const warning = document.getElementById("connection");
+      warning.textContent = "Could not refresh status. Showing the last available data; this does not necessarily mean the thermostat is offline.";
+      warning.hidden = false;
+    }else m.innerHTML=`<div class="card err">${esc(e)}<br><br><a href="/setup">→ Open the setup guide</a></div>`;
+  }}
 }
+let hasDashboard = false;
 render();setInterval(render,300000);
 </script>
