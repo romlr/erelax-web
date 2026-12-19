@@ -20,18 +20,19 @@ const Hist = {
       const r = await fetch(`/api/measure?device_id=${encodeURIComponent(dev)}&module_id=${encodeURIComponent(mod)}&scale=${encodeURIComponent(scale)}&type=${encodeURIComponent(types)}&date_begin=${begin}&date_end=${to}`);
       const d = await r.json();
       if (!r.ok || d.status === "error") throw new Error(d.error?.message || d.error || "History request failed.");
-      let last = begin;
+      let next = begin;
       for (const b of d.body || []) {
         let ts = b.beg_time;
         (b.value || []).forEach((v, k) => {
           const duration = (Array.isArray(b.step_time) ? b.step_time[k] : b.step_time) || step;
           pts.push(point(ts, duration, v));
-          last = Math.max(last, ts);
+          next = Math.max(next, ts + duration);
           ts += duration;
         });
       }
       if ((d.body || []).reduce((n, b) => n + (b.value || []).length, 0) < 1000) break;
-      begin = last + step;
+      if (next <= begin) throw new Error("History pagination did not advance.");
+      begin = next;
     }
     return pts.filter(p => p.t >= from && p.t <= to).sort((a, b) => a.t - b.t);
   },
@@ -116,7 +117,7 @@ const Hist = {
       if (stop <= start) return "";
       const width = x(stop) - x(start), barWidth = width > 2 ? width - 1 : width;
       const percent = 100 * p.on / (p.on + p.off), onHeight = plotHeight * percent / 100;
-      const title = `${new Date(start * 1000).toLocaleString()} – ${new Date(stop * 1000).toLocaleString()}\nBoiler on ${percent.toFixed(1)}%, off ${(100 - percent).toFixed(1)}%`;
+      const title = `${new Date(start * 1000).toLocaleString()} – ${new Date(stop * 1000).toLocaleString()}\nHeating on ${percent.toFixed(1)}%, off ${(100 - percent).toFixed(1)}%`;
       const zeroMarker = percent === 0 ? `<rect x="${x(start).toFixed(2)}" y="${tempBottom - 2}" width="${barWidth.toFixed(2)}" height="2" fill="var(--activity)" pointer-events="none"/>` : "";
       return `<g class="activity-bar chart-sample" ${visibleActivity.length <= 100 ? 'tabindex="0"' : ""}><title>${title}</title><rect x="${x(start).toFixed(2)}" y="${T}" width="${barWidth.toFixed(2)}" height="${plotHeight}" fill="transparent"/><rect class="activity-fill${o.animateActivity === false ? " no-animation" : ""}" x="${x(start).toFixed(2)}" y="${(tempBottom - onHeight).toFixed(2)}" width="${barWidth.toFixed(2)}" height="${onHeight.toFixed(2)}" fill="var(--activity)" fill-opacity=".55" pointer-events="none"/>${zeroMarker}</g>`;
     }).join("");
@@ -131,6 +132,6 @@ const Hist = {
       ${o.showMeasured === false ? "" : `<path d="${line("temp")}" stroke="var(--cool)" stroke-width="2.5" fill="none"/>`}${tip}</svg>
       <div class="legend">${toggle("showMeasured", "Measured", "cool", o.showMeasured !== false)}${toggle("showTarget", "Target", "acc", o.showTarget !== false)}${validActivity.length ? toggle("showActivity", "Heating activity", "activity", showActivity) : ""}<span>${pts.length} points</span></div>
       <div class="history-readout" aria-live="polite">Hover over the graph to see values.</div>
-      <div class="history-note">${!showActivity ? "" : visibleActivity.length ? "Boiler on percentage uses reported on/off time; the remainder is off. Activity may include hot water." : activityNote}</div>`;
+      <div class="history-note">${!showActivity ? "" : visibleActivity.length ? "Heating activity is the percentage of reported on/off time that the boiler was on. It may include hot water." : activityNote}</div>`;
   },
 };

@@ -1,8 +1,10 @@
 import http.client
 import json
+import tempfile
 import threading
 import types
 import unittest
+from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import server
@@ -46,6 +48,132 @@ class OverrideTests(unittest.TestCase):
         conn.close()
         return result
 
+    def test_logo_is_served_and_used_on_all_pages(self):
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+        for path in ("/", "/history", "/program", "/setup"):
+            with self.subTest(path=path):
+                conn.request("GET", path)
+                response = conn.getresponse()
+                body = response.read()
+                self.assertEqual(response.status, 200)
+                self.assertIn(b'<link rel="icon" type="image/png" href="/erelax-logo.png">', body)
+                self.assertIn(b'<img src="/erelax-logo.png" alt="">Vaillant eRELAX', body)
+        conn.request("GET", "/erelax-logo.png")
+        response = conn.getresponse()
+        self.assertEqual(response.status, 200)
+        self.assertEqual(response.getheader("Content-Type"), "image/png")
+        self.assertEqual(response.read(), (server.HERE / "erelax-logo.png").read_bytes())
+        conn.close()
+
+    @patch.object(server, "run_tests", return_value=[])
+    @patch.object(server, "save_config")
+    def test_setup_posts_require_local_json(self, save, run):
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+        for path in ("/api/config", "/api/test"):
+            for headers, expected in [
+                ({"Origin": "http://example.com", "Content-Type": "application/json"}, 403),
+                ({"Origin": f"http://{self.host}", "Content-Type": "text/plain"}, 415),
+                ({"Origin": f"http://{self.host}", "Content-Type": "application/json"}, 200),
+            ]:
+                with self.subTest(path=path, expected=expected):
+                    conn.request("POST", path, "{}", {"Host": self.host, **headers})
+                    response = conn.getresponse()
+                    self.assertEqual(response.status, expected)
+                    response.read()
+        save.assert_called_once_with({})
+        run.assert_called_once_with()
+        conn.close()
+
+    @patch.object(server, "api")
+    def test_api_reads_reject_nonlocal_host(self, api):
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+        conn.request("GET", "/api/status", headers={"Host": "example.com"})
+        response = conn.getresponse()
+        self.assertEqual(response.status, 403)
+        response.read()
+        conn.close()
+        api.assert_not_called()
+
+    def test_custom_client_secret_is_preserved_and_can_be_reset(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / ".env").write_text("# Keep local settings\nPORT=9999\n")
+            settings = {"USERNAME": "user", "PASSWORD": "password", "CLIENT_ID": "custom",
+                        "CLIENT_SECRET": "secret", "USER_PREFIX": "vaillant", "APP_VERSION": "1"}
+            with patch.object(server, "HERE", root), patch.object(server, "TOKEN_FILE", root / "token"), \
+                    patch.dict(server.CFG, settings, clear=True), patch.dict(server._token, {}, clear=True), \
+                    patch.dict(server._cache, {}, clear=True):
+                server.save_config({"USERNAME": "user", "CLIENT_ID": "custom"})
+                self.assertEqual(server.CFG["CLIENT_SECRET"], "secret")
+                self.assertIn("PORT=9999", (root / ".env").read_text())
+                self.assertEqual((root / ".env").stat().st_mode & 0o777, 0o600)
+                previous = (root / ".env").read_text()
+                with patch.object(server.os, "replace", side_effect=OSError("disk error")):
+                    with self.assertRaises(OSError):
+                        server.save_config({"USERNAME": "changed"})
+                self.assertEqual((root / ".env").read_text(), previous)
+                self.assertEqual(server.CFG["USERNAME"], "user")
+                with self.assertRaises(ValueError):
+                    server.save_config({"USERNAME": "user\nPASSWORD=bad"})
+                self.assertEqual(server.CFG["USERNAME"], "user")
+                server.save_config({"USERNAME": "user"})
+                self.assertEqual((server.CFG["CLIENT_ID"], server.CFG["CLIENT_SECRET"]), server.DEFAULT_CLIENT)
+                password = '"quoted\\password"'
+                server.save_config({"PASSWORD": password})
+                with patch.dict(server.os.environ, {}, clear=True):
+                    server.load_env()
+                    self.assertEqual(server.os.environ["PASSWORD"], password)
+                    self.assertEqual(server.os.environ["PORT"], "9999")
+
+    def test_expired_token_refresh_is_serialized(self):
+        entered, release = threading.Event(), threading.Event()
+        results = []
+        def refresh():
+            entered.set()
+            self.assertTrue(release.wait(5))
+            server._token.update(access_token="new", expires_at=server.time.time() + 3600)
+        with patch.dict(server._token, {"access_token": "old", "refresh_token": "refresh", "expires_at": 0}, clear=True), \
+                patch.object(server, "refresh", side_effect=refresh) as mocked:
+            first = threading.Thread(target=lambda: results.append(server.access_token()))
+            second = threading.Thread(target=lambda: results.append(server.access_token()))
+            first.start()
+            self.assertTrue(entered.wait(5))
+            second.start()
+            release.set()
+            first.join(5)
+            second.join(5)
+            self.assertFalse(first.is_alive() or second.is_alive())
+            self.assertEqual(results, ["new", "new"])
+            mocked.assert_called_once()
+
+    def test_rejected_cached_token_is_not_reloaded_from_disk(self):
+        def login():
+            server._token.update(access_token="new", expires_at=server.time.time() + 3600)
+        with patch.dict(server._token, {"access_token": "old", "expires_at": server.time.time() + 3600}, clear=True), \
+                patch.dict(server._cache, {}, clear=True), patch.object(server, "login", side_effect=login) as mocked, \
+                patch.object(server, "post", side_effect=[RuntimeError("HTTP 401"), {"status": "ok"}]) as post:
+            self.assertEqual(server.api("read", {}, ttl=0), {"status": "ok"})
+            self.assertEqual([call.args[2] for call in post.call_args_list], ["old", "new"])
+            mocked.assert_called_once()
+
+    def test_refresh_network_failure_does_not_trigger_login(self):
+        with patch.dict(server._token, {"access_token": "old", "refresh_token": "refresh", "expires_at": 0}, clear=True), \
+                patch.object(server, "refresh", side_effect=TimeoutError("timeout")), \
+                patch.object(server, "login") as login:
+            with self.assertRaises(TimeoutError):
+                server.access_token()
+            login.assert_not_called()
+
+    @patch.object(server, "post")
+    @patch.object(server, "api")
+    def test_manual_override_is_rejected_in_summer(self, api, post):
+        self.status["body"]["devices"][0]["system_mode"] = "summer"
+        api.return_value = self.status
+        code, result = self.request()
+        self.assertEqual(code, 409)
+        self.assertIn("summer", result["error"])
+        post.assert_not_called()
+
     @patch.object(server, "api", return_value={"status": "ok", "body": {"devices": []}})
     def test_explicit_status_refresh_bypasses_cache(self, api):
         conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
@@ -65,6 +193,24 @@ class OverrideTests(unittest.TestCase):
         server.api("api/getthermostatsdata", server.THERMOSTAT_DATA, ttl=0)
         self.assertEqual(server._cache[key][1]["status"], "old")
         server._cache.clear()
+
+    def test_inflight_read_cannot_repopulate_invalidated_cache(self):
+        entered, release = threading.Event(), threading.Event()
+        def read(*args, **kwargs):
+            entered.set()
+            if not release.wait(5):
+                raise TimeoutError("test read timed out")
+            return {"status": "old"}
+        server.clear_cache()
+        with patch.object(server, "access_token", return_value="token"), patch.object(server, "post", side_effect=read):
+            worker = threading.Thread(target=lambda: server.api("read", {}, ttl=30))
+            worker.start()
+            self.assertTrue(entered.wait(5))
+            server.clear_cache()
+            release.set()
+            worker.join(5)
+            self.assertFalse(worker.is_alive())
+            self.assertFalse(server._cache)
 
     @patch.object(server, "access_token", return_value="token")
     @patch.object(server, "post", return_value={"status": "ok"})

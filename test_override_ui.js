@@ -9,7 +9,7 @@ function harness(options = {}) {
     .replace(/render\(\);setInterval\(render,300000\);/, "");
   const timers = [], writes = [], reads = [];
   let reported = options.target === undefined ? 20.5 : options.target, outdoor = 7.5, outcome = "ok", away = false, manual = true,
-    system = options.system === undefined ? "winter" : options.system, boost = false, reachable = true, readGate = null, failRead = false, markup = "";
+    system = options.system === undefined ? "winter" : options.system, boost = false, reachable = true, readGate = null, failRead = false, failMarkup = false, markup = "";
   const element = () => ({
     disabled: false, hidden: true, textContent: "", innerHTML: "", value: "", attributes: {}, dataset: {},
     addEventListener(event, callback) { this[event] = callback; },
@@ -32,14 +32,16 @@ function harness(options = {}) {
   }});
   const controls = {querySelector: selector => nodes[selector]};
   const card = {isConnected: true, querySelector: selector => selector === ".override" ? controls : nodes[selector]};
-  const main = {innerHTML: "existing dashboard", append(...children) { this.children = children; }};
+  const main = {innerHTML: "existing dashboard", replaceChildren(fragment) { this.children = fragment.children; }};
   const mini = element(), historyCalls = [];
   const connection = element(), updated = element();
   const historyCard = {querySelector: selector => selector === ".mini" ? mini : null};
   const document = {
     getElementById: id => id === "m" ? main : id === "connection" ? connection : id === "upd" ? updated : element(),
+    createDocumentFragment() { return {children: [], append(...children) { this.children.push(...children); }}; },
     createElement() {
       return {set innerHTML(html) {
+        if (failMarkup) { failMarkup = false; throw new Error("Cannot render"); }
         markup = html;
         this.children = [...html.matchAll(/<(?:div|details) class="card(?: [^"]*)?"[^>]*>(?:<h3[^>]*>)?([^<]*)/g)]
           .map(match => match[0].includes("thermostat-card") ? card :
@@ -77,7 +79,7 @@ function harness(options = {}) {
     {_id: "m", therm_system_mode: options.moduleSystem, measured: {setpoint_temp: reported}, setpoint_away: {setpoint_activate: false}});
   return {nodes: exposedNodes, temperatureMessage, modeMessage, timers, writes, reads, main, mini, connection, updated, historyCalls, render: context.renderDashboard, help: context.renderHelp, modeFor: context.modeFor, modeClass: context.modeClass, heatingFor: context.heatingFor, dial: context.dial, canResume: context.canResume, scheduleReported: context.scheduleReported, setReported(value) { reported = value; },
     holdNextRead() { let release; readGate = new Promise(resolve => { release = resolve; }); return release; },
-    failNextRead() { failRead = true; },
+    failNextRead() { failRead = true; }, failNextRender() { failMarkup = true; },
     setOutcome(value) { outcome = value; }, setAway(value) { away = value; }, setManual(value) { manual = value; },
     setOutdoor(value) { outdoor = value; }, setSystem(value) { system = value; }, setBoost(value) { boost = value; },
     setReachable(value) { reachable = value; }, markup() { return markup; }};
@@ -151,6 +153,11 @@ test("a failed refresh keeps previous dashboard data and reports a service probl
   assert.match(h.connection.textContent, /last available data.*not necessarily.*offline/);
   await h.render();
   assert.equal(h.connection.hidden, true);
+  const refreshed = h.main.children;
+  h.failNextRender();
+  await h.render();
+  assert.equal(h.main.children, refreshed);
+  assert.equal(h.connection.hidden, false);
 });
 
 test("thermostat connection warning is based on reported reachability", async () => {

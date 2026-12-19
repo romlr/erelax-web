@@ -2,24 +2,28 @@
 <meta charset="utf-8"><title>eRELAX history</title>
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <link rel="stylesheet" href="/style.css">
+<link rel="icon" type="image/png" href="/erelax-logo.png">
 <script src="/theme.js"></script>
-<header><b>🔥 Vaillant eRELAX</b><nav><a href="/">Dashboard</a><a class="on" href="/history">History</a><a href="/program">Program</a><a href="/setup">Setup</a><button id="theme-toggle" class="theme-toggle" type="button">☀ Light mode</button></nav></header>
+<header><b class="brand"><img src="/erelax-logo.png" alt="">Vaillant eRELAX</b><nav><a href="/">Dashboard</a><a class="on" href="/history">History</a><a href="/program">Program</a><a href="/setup">Setup</a><button id="theme-toggle" class="theme-toggle" type="button">☀ Light mode</button></nav></header>
 <main>
 <div class="card">
-  <div style="display:flex;gap:10px;flex-wrap:wrap;align-items:center">
-    <select id="mod"></select>
-    <select id="range">
+  <div class="history-toolbar">
+    <label class="history-field">Thermostat<select id="mod"></select></label>
+    <label class="history-field">Period<select id="range">
       <option value="1">Last 24 hours</option><option value="7" selected>Last 7 days</option>
       <option value="30">Last 30 days</option><option value="90">Last 3 months</option>
       <option value="180">Last 6 months</option><option value="365">Last year</option><option value="1095">Last 3 years</option>
       <option value="custom">Custom…</option>
-    </select>
-    <span id="cust" style="display:none"><input type="date" id="d1"> → <input type="date" id="d2"></span>
+    </select></label>
+    <div id="cust" class="history-custom" hidden>
+      <label class="history-field">From<input type="date" id="d1"></label>
+      <label class="history-field">To<input type="date" id="d2"></label>
+      <button type="button" class="sec" onclick="go()">Apply dates</button>
+    </div>
     <label class="history-toggle"><input id="show-activity" type="checkbox" checked> Heating activity</label>
-    <button onclick="go()">Show</button>
-    <button class="sec" onclick="probe()">How far back does my data go?</button>
+    <button type="button" class="sec" onclick="probe()">How far back does my data go?</button>
   </div>
-  <div id="info" class="k" style="margin-top:10px"></div>
+  <div id="info" class="k" style="margin-top:10px" role="status"></div>
 </div>
 <div class="card"><div id="chart">Loading…</div></div>
 <div class="card k" style="text-transform:none;letter-spacing:0">
@@ -32,9 +36,18 @@
 <script>
 const $=i=>document.getElementById(i),q=new URLSearchParams(location.search);
 let dev=q.get("device_id"),mod=q.get("module_id"),chartRequest=0,chartData=null;
+let appliedDates=null;
 const chartOptions={showMeasured:true,showTarget:true};
 const esc=s=>String(s??"").replace(/[&<>]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;"}[c]));
-$("range").onchange=()=>$("cust").style.display=$("range").value=="custom"?"":"none";
+$("range").onchange=()=>{
+  const custom=$("range").value==="custom";
+  $("cust").hidden=!custom;
+  if(custom){
+    chartRequest++;
+    $("info").textContent="Choose dates, then select Apply dates.";
+    if(!chartData)$("chart").textContent="Choose dates to show history.";
+  }else if($("mod").value)go();
+};
 async function init(){
   try{
     const s=await (await fetch("/api/status")).json();
@@ -47,7 +60,15 @@ async function init(){
   }catch(e){$("chart").innerHTML=`<span style="color:var(--bad)">${esc(e)}</span> <a href="/setup">Setup</a>`}
 }
 function sel(){[dev,mod]=$("mod").value.split("|")}
-$("mod").onchange=()=>{sel();go()};
+$("mod").onchange=()=>{
+  sel();
+  if($("range").value==="custom" &&
+      (!appliedDates || appliedDates.start!==$("d1").value || appliedDates.end!==$("d2").value)){
+    chartRequest++;chartData=null;
+    $("chart").textContent="Choose dates to show history.";
+    $("info").textContent="Choose dates, then select Apply dates.";
+  }else go();
+};
 function showChart(){
   if(chartData)Hist.mount($("chart"),chartData,{...chartOptions,showActivity:$("show-activity").checked,
     onToggle(key,value){
@@ -60,7 +81,17 @@ async function go(){
   const request = ++chartRequest;
   sel();
   const now=Math.floor(Date.now()/1000);let from,to=now;
-  if($("range").value=="custom"){from=Date.parse($("d1").value)/1000;to=Date.parse($("d2").value)/1000+86399;if(!from||!to){$("info").textContent="Pick both dates";return}}
+  if($("range").value=="custom"){
+    const start=new Date(`${$("d1").value}T00:00:00`),end=new Date(`${$("d2").value}T00:00:00`);
+    if(!Number.isFinite(start.getTime())||!Number.isFinite(end.getTime())||start>end){
+      $("info").textContent="Choose a start date and an end date on or after it.";
+      if(!chartData)$("chart").textContent="Choose dates to show history.";
+      return;
+    }
+    appliedDates={start:$("d1").value,end:$("d2").value};
+    end.setDate(end.getDate()+1);
+    from=start.getTime()/1000;to=end.getTime()/1000-1;
+  }
   else from=now-86400*$("range").value;
   const [scale]=Hist.scaleFor(to-from);
   chartData=null;

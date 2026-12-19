@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Local web UI for Vaillant eRELAX / vSMART (Netatmo backend). Stdlib only."""
-import json, math, os, sys, threading, time, urllib.parse, urllib.request, urllib.error
+import json, math, os, sys, tempfile, threading, time, urllib.parse, urllib.request, urllib.error
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -16,7 +16,15 @@ def load_env():
             line = line.strip()
             if line and not line.startswith("#") and "=" in line:
                 k, v = line.split("=", 1)
-                os.environ.setdefault(k.strip(), v.strip().strip('"\''))
+                v = v.strip()
+                if v.startswith('"') and v.endswith('"'):
+                    try:
+                        v = json.loads(v)
+                    except json.JSONDecodeError:
+                        v = v[1:-1]
+                elif v.startswith("'") and v.endswith("'"):
+                    v = v[1:-1]
+                os.environ.setdefault(k.strip(), v)
 
 
 load_env()
@@ -30,7 +38,10 @@ CFG["USER_PREFIX"] = CFG["USER_PREFIX"] or "vaillant"
 CFG["APP_VERSION"] = CFG["APP_VERSION"] or "1.4.4.0"
 _token = {}
 _cache = {}
+_cache_revision = 0
+_cache_lock = threading.Lock()
 _override_lock = threading.Lock()
+_auth_lock = threading.RLock()
 THERMOSTAT_DATA = {"device_type": "NAVaillant", "data_amount": "app", "sync_device_id": "all"}
 
 
@@ -50,9 +61,19 @@ def post(path, data, token=None, *, json_body=False):
         raise RuntimeError(f"{path}: HTTP {e.code} {body[:300]}")
 
 
+def write_private(path, content):
+    fd, name = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent, text=True)
+    temporary = Path(name)
+    try:
+        with os.fdopen(fd, "w") as f:
+            f.write(content)
+        os.replace(temporary, path)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
 def save_token():
-    TOKEN_FILE.write_text(json.dumps(_token))
-    os.chmod(TOKEN_FILE, 0o600)
+    write_private(TOKEN_FILE, json.dumps(_token))
 
 
 def login():
@@ -81,33 +102,52 @@ def store(r):
 
 
 def access_token():
-    if not _token and TOKEN_FILE.exists():
-        _token.update(json.loads(TOKEN_FILE.read_text()))
-    if not _token:
-        login()
-    elif time.time() >= _token.get("expires_at", 0):
-        try:
-            refresh()
-        except Exception:
+    with _auth_lock:
+        if not _token and TOKEN_FILE.exists():
+            _token.update(json.loads(TOKEN_FILE.read_text()))
+        if not _token:
             login()
-    return _token["access_token"]
+        elif time.time() >= _token.get("expires_at", 0):
+            try:
+                refresh()
+            except RuntimeError as e:
+                if not any(f"HTTP {code}" in str(e) for code in (400, 401, 403)):
+                    raise
+                login()
+        return _token["access_token"]
+
+
+def clear_cache():
+    global _cache_revision
+    with _cache_lock:
+        _cache.clear()
+        _cache_revision += 1
 
 
 def api(path, data, ttl=30):
     key = (path, json.dumps(data, sort_keys=True))
-    hit = _cache.get(key)
-    if hit and time.time() - hit[0] < ttl:  # be gentle with Netatmo rate limits
-        return hit[1]
+    with _cache_lock:
+        hit = _cache.get(key)
+        if hit and time.time() - hit[0] < ttl:  # be gentle with Netatmo rate limits
+            return hit[1]
+        revision = _cache_revision
+    token = access_token()
     try:
-        res = post(path, data, access_token())
+        res = post(path, data, token)
     except RuntimeError as e:
         if "HTTP 403" in str(e) or "HTTP 401" in str(e):
-            _token.clear()
-            res = post(path, data, access_token())
+            with _auth_lock:
+                if _token.get("access_token") == token:
+                    _token.clear()
+                    login()
+                token = access_token()
+            res = post(path, data, token)
         else:
             raise
     if ttl > 0:
-        _cache[key] = (time.time(), res)
+        with _cache_lock:
+            if revision == _cache_revision:
+                _cache[key] = (time.time(), res)
     return res
 
 
@@ -119,20 +159,40 @@ DEFAULT_CLIENT = ("na_client_android_vaillant", "929a9f6253babbee1a6e8d4bd51745f
 
 
 def save_config(new):
-    # client id/secret: blank means "back to the official Vaillant app values"
-    CFG["CLIENT_ID"], CFG["CLIENT_SECRET"] = DEFAULT_CLIENT
-    for k in ("USERNAME", "PASSWORD", "CLIENT_ID", "CLIENT_SECRET"):
-        v = (new.get(k) or "").strip()
-        if v:  # empty = keep existing (lets the user leave the password blank)
-            CFG[k] = v
-    lines = [f"{k}={CFG[k]}" for k in FIELDS] + [
-        f"USER_PREFIX={CFG['USER_PREFIX']}", f"APP_VERSION={CFG['APP_VERSION']}"]
-    env = HERE / ".env"
-    env.write_text("\n".join(lines) + "\n")
-    os.chmod(env, 0o600)
-    _token.clear()
-    _cache.clear()
-    TOKEN_FILE.unlink(missing_ok=True)
+    with _auth_lock:
+        values = {}
+        for key in FIELDS:
+            value = new.get(key, "")
+            if not isinstance(value, str) or "\n" in value or "\r" in value:
+                raise ValueError(f"Invalid value for {key}.")
+            values[key] = value.strip()
+        updated = dict(CFG)
+        for key in ("USERNAME", "PASSWORD"):
+            if values[key]:
+                updated[key] = values[key]
+        client_id, client_secret = values["CLIENT_ID"], values["CLIENT_SECRET"]
+        if not client_id and not client_secret:
+            updated["CLIENT_ID"], updated["CLIENT_SECRET"] = DEFAULT_CLIENT
+        else:
+            updated["CLIENT_ID"] = client_id or DEFAULT_CLIENT[0]
+            updated["CLIENT_SECRET"] = client_secret or (
+                CFG["CLIENT_SECRET"] if updated["CLIENT_ID"] == CFG["CLIENT_ID"] else DEFAULT_CLIENT[1])
+        env = HERE / ".env"
+        managed = (*FIELDS, "USER_PREFIX", "APP_VERSION")
+        lines, written = [], set()
+        for line in env.read_text().splitlines() if env.exists() else []:
+            key = line.split("=", 1)[0].strip() if "=" in line and not line.lstrip().startswith("#") else ""
+            if key in managed:
+                lines.append(f"{key}={json.dumps(updated[key], ensure_ascii=False)}")
+                written.add(key)
+            else:
+                lines.append(line)
+        lines.extend(f"{key}={json.dumps(updated[key], ensure_ascii=False)}" for key in managed if key not in written)
+        write_private(env, "\n".join(lines) + "\n")
+        CFG.update(updated)
+        _token.clear()
+        clear_cache()
+        TOKEN_FILE.unlink(missing_ok=True)
 
 
 def run_tests():
@@ -146,11 +206,12 @@ def run_tests():
     missing = [k for k in REQUIRED if not CFG[k]]
     if not add("Fields filled in", not missing,
                "Email and password present" if not missing else "Missing: " + ", ".join(missing),
-               "Fill the form in step 3 and click Save."):
+               "Fill the form in step 2 and click Save."):
         return steps
     try:
-        _token.clear()
-        login()
+        with _auth_lock:
+            _token.clear()
+            login()
         add("Login (OAuth token)", True, "Netatmo accepted your credentials")
     except Exception as e:
         m = str(e)
@@ -167,7 +228,7 @@ def run_tests():
         add("Login (OAuth token)", False, m, hint)
         return steps
     try:
-        _cache.clear()
+        clear_cache()
         r = api("api/getthermostatsdata", {"device_type": "NAVaillant", "data_amount": "app",
                                            "sync_device_id": "all"}, ttl=0)
         devs = (r.get("body") or {}).get("devices") or []
@@ -184,26 +245,49 @@ class H(BaseHTTPRequestHandler):
         try:
             if self.path == "/api/override":
                 return self.set_override()
-            n = int(self.headers.get("Content-Length") or 0)
-            body = json.loads(self.rfile.read(n) or b"{}")
+            if self.path not in ("/api/config", "/api/test"):
+                return self.send(404, {"error": "not found"})
+            if not self.local_json_request():
+                return
+            try:
+                n = int(self.headers.get("Content-Length", "0"))
+                if n <= 0 or n > 4096:
+                    raise ValueError("Invalid request size.")
+                body = json.loads(self.rfile.read(n))
+                if not isinstance(body, dict):
+                    raise ValueError("Expected a JSON object.")
+            except (ValueError, json.JSONDecodeError) as e:
+                return self.send(400, {"error": str(e)})
             if self.path == "/api/config":
-                save_config(body)
+                try:
+                    save_config(body)
+                except ValueError as e:
+                    return self.send(400, {"error": str(e)})
                 return self.send(200, {"ok": True})
             if self.path == "/api/test":
                 return self.send(200, {"steps": run_tests()})
-            self.send(404, {"error": "not found"})
         except Exception as e:
             self.send(500, {"error": str(e)})
 
-    def set_override(self):
+    def local_host(self):
         port = self.server.server_address[1]
         host = self.headers.get("Host", "")
-        allowed_hosts = (f"127.0.0.1:{port}", f"localhost:{port}")
-        if (host not in allowed_hosts or self.headers.get("Origin") != f"http://{host}"
+        return host in (f"127.0.0.1:{port}", f"localhost:{port}")
+
+    def local_json_request(self):
+        host = self.headers.get("Host", "")
+        if (not self.local_host() or self.headers.get("Origin") != f"http://{host}"
                 or self.headers.get("Sec-Fetch-Site", "same-origin") != "same-origin"):
-            return self.send(403, {"error": "Only this local web app can change the thermostat."})
+            self.send(403, {"error": "Only this local web app can send this request."})
+            return False
         if self.headers.get_content_type() != "application/json":
-            return self.send(415, {"error": "Expected JSON."})
+            self.send(415, {"error": "Expected JSON."})
+            return False
+        return True
+
+    def set_override(self):
+        if not self.local_json_request():
+            return
         try:
             length = int(self.headers.get("Content-Length", "0"))
             if length <= 0 or length > 4096:
@@ -242,6 +326,8 @@ class H(BaseHTTPRequestHandler):
                     return self.send(400, {"error": "Thermostat not found."})
                 device, module = matches[0]
                 if action == "set":
+                    if (device.get("system_mode") or module.get("therm_system_mode")) == "summer":
+                        return self.send(409, {"error": "Temperature adjustment is unavailable in summer mode."})
                     current = (module.get("measured") or {}).get("setpoint_temp")
                     if type(current) not in (int, float) or not math.isfinite(current) or abs(current - expected) > 0.001:
                         return self.send(409, {"error": "The target has changed or is unavailable."})
@@ -303,7 +389,7 @@ class H(BaseHTTPRequestHandler):
                         return self.send(502, {"error": "Netatmo refused the command (HTTP 403). Check account permissions.", "uncertain": False})
                     raise
                 finally:
-                    _cache.clear()
+                    clear_cache()
                 if result.get("status") != "ok":
                     return self.send(502, {"error": "Netatmo did not confirm the command.",
                                            "uncertain": result.get("status") != "error"})
@@ -330,13 +416,16 @@ class H(BaseHTTPRequestHandler):
         u = urllib.parse.urlparse(self.path)
         q = {k: v[0] for k, v in urllib.parse.parse_qs(u.query).items()}
         try:
+            if u.path.startswith("/api/") and not self.local_host():
+                return self.send(403, {"error": "Only this local web app can access API data."})
             if u.path == "/":
                 return self.send(200, (HERE / "index.html").read_bytes(), "text/html; charset=utf-8")
             if u.path == "/setup":
                 return self.send(200, (HERE / "setup.html").read_bytes(), "text/html; charset=utf-8")
             if u.path == "/api/config":  # never send the secrets back
-                return self.send(200, {k: (bool(CFG[k]) if k in ("PASSWORD", "CLIENT_SECRET") else CFG[k])
-                                       for k in FIELDS})
+                config = {k: (bool(CFG[k]) if k in ("PASSWORD", "CLIENT_SECRET") else CFG[k]) for k in FIELDS}
+                config["CUSTOM_CLIENT"] = (CFG["CLIENT_ID"], CFG["CLIENT_SECRET"]) != DEFAULT_CLIENT
+                return self.send(200, config)
             if u.path == "/api/status":
                 return self.send(200, api("api/getthermostatsdata", THERMOSTAT_DATA,
                                           ttl=0 if q.get("fresh") == "1" else 30))
@@ -344,6 +433,8 @@ class H(BaseHTTPRequestHandler):
                 return self.send(200, api("api/homesdata", {"gateway_types": "NAVaillant"}))
             if u.path == "/style.css":
                 return self.send(200, (HERE / "style.css").read_bytes(), "text/css; charset=utf-8")
+            if u.path == "/erelax-logo.png":
+                return self.send(200, (HERE / "erelax-logo.png").read_bytes(), "image/png")
             if u.path == "/history.js":
                 return self.send(200, (HERE / "history.js").read_bytes(), "application/javascript; charset=utf-8")
             if u.path == "/theme.js":

@@ -23,9 +23,9 @@ test("loads temperatures and draws on/off percentages for each reported interval
   assert.deepEqual(types.sort(), ["sum_boiler_on,sum_boiler_off", "temperature,sp_temperature"]);
   const chart = hist.chart(data.points, data);
   assert.equal((chart.match(/class="activity-bar chart-sample"/g) || []).length, 3);
-  assert.match(chart, /Boiler on 50\.0%, off 50\.0%/);
-  assert.match(chart, /Boiler on 0\.0%, off 100\.0%/);
-  assert.match(chart, /Boiler on 100\.0%, off 0\.0%/);
+  assert.match(chart, /Heating on 50\.0%, off 50\.0%/);
+  assert.match(chart, /Heating on 0\.0%, off 100\.0%/);
+  assert.match(chart, /Heating on 100\.0%, off 0\.0%/);
   assert.match(chart, /may include hot water/);
   assert.match(chart, /viewBox="0 0 900 300"/);
   assert.match(chart, /<text x="861"[^>]*>100%<\/text>/);
@@ -81,6 +81,58 @@ test("history checkbox updates the current chart without reloading data", async 
   elements.chart.toggle("showActivity", false);
   assert.equal(elements["show-activity"].checked, false);
   assert.equal(calls, 1);
+});
+
+test("preset ranges load automatically while custom dates wait for apply", async () => {
+  const elements = {
+    mod: {value: "device|module"}, range: {value: "1"}, cust: {hidden: true},
+    d1: {value: ""}, d2: {value: ""}, chart: {}, info: {}, "show-activity": {checked: true},
+  };
+  const calls = [];
+  const context = vm.createContext({
+    document: {getElementById: id => elements[id]},
+    location: {search: ""}, URLSearchParams,
+    Hist: {scaleFor: () => ["30min"], loadChart: (...args) => new Promise(resolve => calls.push({args, resolve})),
+      mount: container => { container.innerHTML = "loaded chart"; }},
+  });
+  const html = fs.readFileSync("history.html", "utf8");
+  const script = html.match(/<script>([\s\S]*?)<\/script>/)[1].replace(/init\(\);\s*$/, "");
+  vm.runInContext(script + ";globalThis.go = go;", context);
+  elements.range.value = "7";
+  elements.range.onchange();
+  assert.equal(calls.length, 1);
+  elements.range.value = "custom";
+  elements.range.onchange();
+  assert.equal(elements.cust.hidden, false);
+  calls[0].resolve({points: []});
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.notEqual(elements.chart.innerHTML, "loaded chart");
+  elements.d1.value = "2026-03-29";
+  elements.d2.value = "2026-03-28";
+  await context.go();
+  assert.match(elements.info.textContent, /end date on or after/);
+  assert.equal(calls.length, 1);
+  elements.d2.value = "2026-03-29";
+  elements.mod.value = "other|module";
+  elements.mod.onchange();
+  assert.equal(calls.length, 1);
+  const loading = context.go();
+  assert.equal(calls.length, 2);
+  assert.equal(calls[1].args[2], new Date("2026-03-29T00:00:00").getTime() / 1000);
+  assert.equal(calls[1].args[3], new Date("2026-03-30T00:00:00").getTime() / 1000 - 1);
+  calls[1].resolve({points: []});
+  await loading;
+  assert.equal(elements.chart.innerHTML, "loaded chart");
+  elements.mod.value = "device|module";
+  elements.mod.onchange();
+  assert.equal(calls.length, 3);
+  calls[2].resolve({points: []});
+  elements.range.value = "30";
+  elements.range.onchange();
+  assert.equal(elements.cust.hidden, true);
+  assert.equal(calls.length, 4);
+  calls[3].resolve({points: []});
 });
 
 test("missing and invalid activity does not appear as off", () => {
@@ -149,4 +201,19 @@ test("uses reported variable interval lengths for activity bars", async () => {
   })}));
   const points = await hist.loadActivity("device", "module", 100, 5500, "30min");
   assert.deepEqual(Array.from(points, p => [p.t, p.duration]), [[100, 1800], [1900, 3600]]);
+});
+
+test("pagination advances by the last reported interval rather than the nominal scale", async () => {
+  const begins = [];
+  const hist = history(async url => {
+    const begin = Number(new URL(url, "http://localhost").searchParams.get("date_begin"));
+    begins.push(begin);
+    const body = begins.length === 1 ?
+      [{beg_time: 100, step_time: 900, value: Array.from({length: 1000}, () => [1, 1])}] :
+      [{beg_time: begin, step_time: 900, value: [[1, 1]]}];
+    return {ok: true, json: async () => ({status: "ok", body})};
+  });
+  const points = await hist.loadActivity("device", "module", 100, 901000, "30min");
+  assert.deepEqual(begins, [100, 900100]);
+  assert.equal(points.length, 1001);
 });
