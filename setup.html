@@ -1,0 +1,63 @@
+<!doctype html>
+<meta charset="utf-8"><title>eRELAX setup</title>
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<link rel="stylesheet" href="/style.css">
+<style>
+h2 .n{background:var(--acc);color:#111;border-radius:50%;display:inline-block;width:26px;height:26px;text-align:center;margin-right:8px}
+label{display:block;margin:12px 0 2px;font-weight:600}input{width:100%}
+.step{padding:8px 12px;border-radius:8px;margin:6px 0}.ok{background:#12382a}.ko{background:#3a1820}
+.tip{background:#3a3214;padding:8px 12px;border-radius:8px;font-size:14px}code{background:#0b1118;padding:1px 6px;border-radius:4px}
+</style>
+<header><b>🔥 Vaillant eRELAX</b><nav><a href="/">Dashboard</a><a href="/history">History</a><a class="on" href="/setup">Setup</a></nav></header>
+<main>
+<div class="card"><h2>How it works</h2>
+Your eRELAX never talks to your PC directly: it talks to the <b>Netatmo cloud</b> (Vaillant uses Netatmo's servers).
+This app logs in to that cloud with your Vaillant <b>email</b> and <b>password</b> (the ones from the vSMART / eRELAX app),
+(the app key is built in).
+Everything stays on your computer (file <code>.env</code>, localhost only).</div>
+
+<div class="card"><h2><span class="n">1</span>Check your Vaillant account</h2>
+Open your Vaillant app (vSMART / eRELAX / multiMATIC) and make sure you can see your thermostat there.
+You will use the <b>same email and password</b> here. <b>No developer account is needed</b>:
+Netatmo refuses password logins from home-made developer apps (that gives the "HTTP 403 request is blocked" error),
+so this app identifies itself like the official Vaillant Android app instead.</div>
+
+<div class="card"><h2><span class="n">2</span>Enter your credentials</h2>
+<label>Vaillant email</label><input id="USERNAME" autocomplete="off">
+<label>Vaillant password <small id="pw"></small></label><input id="PASSWORD" type="password" autocomplete="off">
+<details><summary>Advanced (leave empty)</summary>
+<label>Client ID</label><input id="CLIENT_ID" autocomplete="off" placeholder="default: official Vaillant app">
+<label>Client Secret</label><input id="CLIENT_SECRET" type="password" autocomplete="off" placeholder="default: official Vaillant app"></details>
+<button onclick="save()">Save</button> <span id="saved"></span></div>
+
+<div class="card"><h2><span class="n">3</span>Verify</h2>
+Click to test: fields → login → reading your thermostat.<br>
+<button onclick="test()">Run test</button>
+<div id="res"></div></div>
+
+<div class="card"><h2>Troubleshooting</h2><ul>
+<li><b>HTTP 403 blocked</b>: you are using a custom Client ID. Clear the Advanced fields, Save, test again; also try without VPN.</li>
+<li><b>invalid_grant</b>: wrong email/password for the Vaillant account.</li>
+<li><b>No device returned</b>: thermostat not linked to this account, or it uses a newer Vaillant system (e.g. sensoAPP / myVAILLANT) that is not Netatmo-based.</li>
+<li><b>429 / too many requests</b>: wait a few minutes; results are cached to avoid this.</li>
+<li>Still stuck? Copy the red message (not your secrets) and ask for help.</li></ul></div>
+</main>
+<script>
+const $=i=>document.getElementById(i);
+const esc=s=>String(s).replace(/[&<>]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;"}[c]));
+fetch("/api/config").then(r=>r.json()).then(c=>{
+  $("USERNAME").value=c.USERNAME;
+  if(c.PASSWORD)$("pw").textContent="(saved - leave empty to keep)";
+  if(c.CLIENT_SECRET)$("cs").textContent="(saved - leave empty to keep)";});
+async function save(){
+  const b={};for(const k of ["USERNAME","PASSWORD","CLIENT_ID","CLIENT_SECRET"])b[k]=$(k).value;
+  const r=await fetch("/api/config",{method:"POST",body:JSON.stringify(b)});
+  $("saved").textContent=r.ok?"✔ Saved":"✘ Error";
+  $("PASSWORD").value=$("CLIENT_SECRET").value="";}
+async function test(){
+  $("res").innerHTML="Testing…";
+  const d=await (await fetch("/api/test",{method:"POST",body:"{}"})).json();
+  $("res").innerHTML=(d.steps||[]).map(s=>`<div class="step ${s.ok?"ok":"ko"}">${s.ok?"✔":"✘"} <b>${esc(s.name)}</b>: ${esc(s.msg)}${s.ok?"":`<br>💡 ${esc(s.hint)}`}</div>`).join("")
+   +((d.steps||[]).length&&d.steps.every(s=>s.ok)?'<div class="step ok">🎉 All good! <a href="/">Open the dashboard</a></div>':"");
+}
+</script>

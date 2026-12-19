@@ -1,0 +1,68 @@
+<!doctype html>
+<meta charset="utf-8"><title>eRELAX history</title>
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<link rel="stylesheet" href="/style.css">
+<header><b>🔥 Vaillant eRELAX</b><nav><a href="/">Dashboard</a><a class="on" href="/history">History</a><a href="/setup">Setup</a></nav></header>
+<main>
+<div class="card">
+  <div style="display:flex;gap:10px;flex-wrap:wrap;align-items:center">
+    <select id="mod"></select>
+    <select id="range">
+      <option value="1">Last 24 hours</option><option value="7" selected>Last 7 days</option>
+      <option value="30">Last 30 days</option><option value="90">Last 3 months</option>
+      <option value="180">Last 6 months</option><option value="365">Last year</option><option value="1095">Last 3 years</option>
+      <option value="custom">Custom…</option>
+    </select>
+    <span id="cust" style="display:none"><input type="date" id="d1"> → <input type="date" id="d2"></span>
+    <button onclick="go()">Show</button>
+    <button class="sec" onclick="probe()">How far back does my data go?</button>
+  </div>
+  <div id="info" class="k" style="margin-top:10px"></div>
+</div>
+<div class="card"><div id="chart">Loading…</div></div>
+<div class="card k" style="text-transform:none;letter-spacing:0">
+  <b>About depth:</b> Netatmo serves at most 1024 points per request. The page picks the resolution from the range:
+  30 min (≤14 days), 3 h (≤85 days), 1 day (≤700 days), 1 week (beyond) and pages through the data automatically.
+  How long Netatmo actually keeps data depends on your account — use the button above to measure it.
+</div>
+</main>
+<script src="/history.js"></script>
+<script>
+const $=i=>document.getElementById(i),q=new URLSearchParams(location.search);
+let dev=q.get("device_id"),mod=q.get("module_id");
+const esc=s=>String(s??"").replace(/[&<>]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;"}[c]));
+$("range").onchange=()=>$("cust").style.display=$("range").value=="custom"?"":"none";
+async function init(){
+  try{
+    const s=await (await fetch("/api/status")).json();
+    if(s.error)throw s.error;
+    const opts=[];
+    for(const d of s.body.devices||[])for(const m of d.modules||[])opts.push({d:d._id,m:m._id,n:m.module_name||m._id});
+    $("mod").innerHTML=opts.map(o=>`<option value="${esc(o.d)}|${esc(o.m)}" ${o.m==mod?"selected":""}>${esc(o.n)}</option>`).join("");
+    if(!opts.length)throw "No device found";
+    sel();go();
+  }catch(e){$("chart").innerHTML=`<span style="color:var(--bad)">${esc(e)}</span> <a href="/setup">Setup</a>`}
+}
+function sel(){[dev,mod]=$("mod").value.split("|")}
+$("mod").onchange=()=>{sel();go()};
+async function go(){
+  sel();
+  const now=Math.floor(Date.now()/1000);let from,to=now;
+  if($("range").value=="custom"){from=Date.parse($("d1").value)/1000;to=Date.parse($("d2").value)/1000+86399;if(!from||!to){$("info").textContent="Pick both dates";return}}
+  else from=now-86400*$("range").value;
+  const [scale]=Hist.scaleFor(to-from);
+  $("chart").textContent="Loading…";$("info").textContent=`Resolution: ${scale}`;
+  try{$("chart").innerHTML=Hist.chart(await Hist.load(dev,mod,from,to,scale))}catch(e){$("chart").innerHTML=`<span style="color:var(--bad)">${esc(e)}</span>`}
+}
+async function probe(){
+  sel();$("info").textContent="Probing…";
+  const now=Math.floor(Date.now()/1000);
+  try{
+    const pts=await Hist.load(dev,mod,now-86400*365*8,now,"1month");
+    if(!pts.length){$("info").textContent="No monthly data returned.";return}
+    const f=pts[0].t,days=Math.round((now-f)/86400);
+    $("info").innerHTML=`Oldest data found: <b>${new Date(f*1000).toLocaleDateString()}</b> (~${days} days, ${(days/365).toFixed(1)} years back).`;
+  }catch(e){$("info").innerHTML=`<span style="color:var(--bad)">${esc(e)}</span>`}
+}
+init();
+</script>

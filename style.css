@@ -1,0 +1,25 @@
+:root{--bg:#0f1720;--card:#18222e;--card2:#1f2c3a;--tx:#e8eef5;--mut:#8a9bb0;--acc:#ff8a3d;--cool:#4db6ff;--ok:#3ddc97;--bad:#ff5d6c}
+*{box-sizing:border-box}
+body{font:15px/1.5 system-ui,-apple-system,sans-serif;margin:0;background:var(--bg);color:var(--tx)}
+a{color:var(--cool);text-decoration:none}
+header{display:flex;justify-content:space-between;align-items:center;padding:14px 24px;background:#0b1118;border-bottom:1px solid #223}
+header b{font-size:18px;letter-spacing:.3px}header nav a{margin-left:18px;color:var(--mut)}header nav a.on,header nav a:hover{color:var(--tx)}
+main{max-width:1100px;margin:auto;padding:24px}
+.card{background:var(--card);border-radius:16px;padding:20px;margin-bottom:20px;box-shadow:0 4px 18px #0006}
+.k{color:var(--mut);font-size:12px;text-transform:uppercase;letter-spacing:.8px}
+.chips{display:flex;gap:10px;flex-wrap:wrap;margin-top:14px}
+.chip{background:var(--card2);border-radius:999px;padding:6px 14px;font-size:13px}
+.chip b{color:var(--tx)}.on-heat{background:#4a2a14;color:var(--acc)}
+.top{display:grid;grid-template-columns:300px 1fr;gap:24px;align-items:center}
+@media(max-width:700px){.top{grid-template-columns:1fr}}
+.stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:12px}
+.stat{background:var(--card2);border-radius:12px;padding:12px 14px}.stat .v{font-size:24px;font-weight:600}
+.err{background:#3a1820;color:#ffb3bb}
+table{border-collapse:collapse;width:100%}td,th{padding:5px 8px;border-bottom:1px solid #2a3a4c;text-align:left}th{color:var(--mut);font-weight:500}
+select,input,button{font:inherit;color:var(--tx);background:var(--card2);border:1px solid #33465b;border-radius:8px;padding:7px 12px}
+button{cursor:pointer;background:var(--acc);border:0;color:#111;font-weight:600}button.sec{background:var(--card2);color:var(--tx);border:1px solid #33465b}
+.week{display:grid;grid-template-columns:44px 1fr;gap:6px 10px;align-items:center;font-size:12px;color:var(--mut)}
+.bar{display:flex;height:22px;border-radius:6px;overflow:hidden;background:#111}.bar i{display:block;height:100%}
+.hours{display:flex;justify-content:space-between;font-size:10px;color:var(--mut)}
+.legend{display:flex;gap:14px;margin-top:10px;font-size:12px;color:var(--mut)}.legend i{display:inline-block;width:10px;height:10px;border-radius:3px;margin-right:5px}
+pre{overflow:auto;max-height:300px;font-size:12px;color:var(--mut)}details summary{cursor:pointer;color:var(--mut)}
