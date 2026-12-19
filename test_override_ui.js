@@ -98,6 +98,8 @@ test("away mode and return to schedule wait for reported status", async () => {
   h.setManual(false);
   await h.timers.shift().callback();
   assert.equal(h.nodes[".mode-value"].textContent, "Schedule");
+  assert.equal(h.nodes[".mode-chip"].classList["mode-schedule"], true);
+  assert.equal(h.nodes[".mode-chip"].classList["mode-away"], false);
 });
 
 test("system modes and hot water boost are confirmed by fresh status", async () => {
@@ -285,6 +287,7 @@ test("waits for a fresh reported target without resending the command", async ()
   assert.equal(h.nodes[".mode-value"].textContent, "Manual override");
   assert.equal(h.nodes[".mode-chip"].classList["mode-manual"], true);
   assert.equal(h.nodes[".mode-chip"].classList["mode-away"], false);
+  assert.equal(h.nodes[".mode-chip"].classList["mode-schedule"], false);
   assert.equal(h.nodes[".resume-schedule"].hidden, false);
   assert.equal(h.nodes[".heating-label"].textContent, "🔥 Heating");
   assert.equal(h.nodes[".heating-chip"].classList["on-heat"], true);
@@ -292,8 +295,10 @@ test("waits for a fresh reported target without resending the command", async ()
   assert.equal(h.writes.length, 1);
 });
 
-test("mode colours distinguish manual, away and unknown modes", () => {
+test("mode colours distinguish schedule, manual, away and unknown modes", () => {
   const {modeClass} = harness();
+  assert.equal(modeClass({setpoint_manual: {setpoint_activate: false}, setpoint_away: {setpoint_activate: false}}), "mode-schedule");
+  assert.equal(modeClass({setpoint: {setpoint_mode: "home"}}), "mode-schedule");
   assert.equal(modeClass({setpoint_manual: {setpoint_activate: true}}), "mode-manual");
   assert.equal(modeClass({setpoint: {setpoint_mode: "manual"}}), "mode-manual");
   assert.equal(modeClass({setpoint_away: {setpoint_activate: true}}), "mode-away");

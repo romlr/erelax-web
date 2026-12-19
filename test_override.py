@@ -1,6 +1,7 @@
 import http.client
 import json
 import threading
+import types
 import unittest
 from unittest.mock import MagicMock, patch
 
@@ -142,7 +143,7 @@ class OverrideTests(unittest.TestCase):
                 payload = {"home": {"id": "home", "temperature_control_mode": control},
                            "app_identifier": "app_thermostat_vaillant"}
                 if mode is not None:
-                    payload["therm_mode"] = mode
+                    payload["home"]["therm_mode"] = mode
                 post.assert_called_once_with("api/sethomedata", payload, "token", json_body=True)
 
     @patch.object(server, "access_token", return_value="token")
@@ -307,6 +308,26 @@ class OverrideTests(unittest.TestCase):
         request = urlopen.call_args.args[0]
         self.assertEqual(request.get_header("Content-type"), "application/json")
         self.assertEqual(json.loads(request.data), payload)
+
+    @patch.object(server, "api", return_value={"status": "ok", "body": {}})
+    @patch("server.sys.stderr")
+    def test_disconnected_history_client_does_not_trigger_second_response(self, stderr, api):
+        handler = MagicMock()
+        handler.path = "/api/measure?device_id=device&module_id=module"
+        handler.send = types.MethodType(server.H.send, handler)
+        handler.wfile.write.side_effect = BrokenPipeError()
+        server.H.do_GET(handler)
+        handler.send_response.assert_called_once_with(200)
+        self.assertTrue(handler.close_connection)
+        self.assertIn("Client disconnected", "".join(call.args[0] for call in stderr.write.call_args_list))
+
+    @patch("server.sys.stderr")
+    def test_disconnection_while_sending_headers_is_handled(self, stderr):
+        handler = MagicMock()
+        handler.end_headers.side_effect = ConnectionResetError()
+        server.H.send(handler, 200, {"ok": True})
+        self.assertTrue(handler.close_connection)
+        handler.wfile.write.assert_not_called()
 
 
 if __name__ == "__main__":

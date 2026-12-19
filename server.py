@@ -292,8 +292,8 @@ class H(BaseHTTPRequestHandler):
                                "cooling" if action == "summer" else "heating"},
                                "app_identifier": "app_thermostat_vaillant"}
                     if action != "summer":
-                        payload["therm_mode"] = {"away": "away", "away_resume": "schedule",
-                                                 "winter": "schedule", "frost": "hg"}[action]
+                        payload["home"]["therm_mode"] = {"away": "away", "away_resume": "schedule",
+                                                         "winter": "schedule", "frost": "hg"}[action]
                 try:
                     token = access_token()
                     write_attempted = True
@@ -316,11 +316,15 @@ class H(BaseHTTPRequestHandler):
 
     def send(self, code, body, ctype="application/json"):
         b = body if isinstance(body, bytes) else json.dumps(body).encode()
-        self.send_response(code)
-        self.send_header("Content-Type", ctype)
-        self.send_header("Content-Length", str(len(b)))
-        self.end_headers()
-        self.wfile.write(b)
+        try:
+            self.send_response(code)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(b)))
+            self.end_headers()
+            self.wfile.write(b)
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+            self.close_connection = True
+            print("Client disconnected before receiving the response.", file=sys.stderr)
 
     def do_GET(self):
         u = urllib.parse.urlparse(self.path)

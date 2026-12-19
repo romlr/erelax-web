@@ -27,6 +27,7 @@ function modeClass(module) {
   if (mode === "manual / away") return "mode-mixed";
   if (mode === "manual" || mode === "manual override") return "mode-manual";
   if (mode === "away") return "mode-away";
+  if (mode === "schedule") return "mode-schedule";
   return "";
 }
 function canResume(module) {
@@ -106,7 +107,7 @@ function setupOverride(card, device, module) {
     card.querySelector(".mode-value").textContent = modeFor(reportedModule);
     card.querySelector(".system-value").textContent = reportedDevice.system_mode || reportedModule.therm_system_mode || "–";
     const modeChip = card.querySelector(".mode-chip"), mode = modeClass(reportedModule);
-    for (const name of ["mode-manual", "mode-away", "mode-mixed"]) modeChip.classList.toggle(name, name === mode);
+    for (const name of ["mode-manual", "mode-away", "mode-mixed", "mode-schedule"]) modeChip.classList.toggle(name, name === mode);
     updateButtons();
   }
   async function syncScheduledTarget(attempt, generation) {

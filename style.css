@@ -15,6 +15,7 @@ main{max-width:1100px;margin:auto;padding:24px}
 .mode-manual{background:#56232c;color:#ffd9df}.mode-manual b{color:#ffd9df}
 .mode-away{background:#193d60;color:#d9ebff}.mode-away b{color:#d9ebff}
 .mode-mixed{background:#423162;color:#efe2ff}.mode-mixed b{color:#efe2ff}
+.mode-schedule{background:var(--success-bg);color:var(--ok)}.mode-schedule b{color:var(--ok)}
 :root[data-theme="light"] .mode-manual{background:#ffe5e8;color:#8e2034}
 :root[data-theme="light"] .mode-manual b{color:#8e2034}
 :root[data-theme="light"] .mode-away{background:#dceeff;color:#124e85}
