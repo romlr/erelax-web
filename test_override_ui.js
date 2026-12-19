@@ -38,7 +38,7 @@ function harness() {
     },
   };
   const context = vm.createContext({
-    document, Hist: {load: (...args) => { historyCalls.push(args); return Promise.resolve([]); },
+    document, Hist: {loadChart: (...args) => { historyCalls.push(args); return Promise.resolve({points: [], activity: []}); },
       chart: () => "<svg>history chart</svg>"},
     Option: class {}, confirm: () => { throw new Error("Unexpected confirmation"); },
     setTimeout: (callback, delay) => timers.push({callback, delay}),

@@ -296,13 +296,13 @@ async function render(fresh = false){
           <button type="button" class="sec action-frost">Frost protection</button><button type="button" class="sec action-boost">Hot water boost</button>
         </div>
         </div></div></div>
-      <div class="card"><h3 style="margin-top:0">Last 24 h ${help("last 24 hours","Temperature history over the last 24 hours. Blue is measured temperature; dashed orange is the target. Open full history to choose another period.")} <a href="${hl}" style="font-size:13px">full history →</a></h3><div class="mini k">loading…</div></div>
+      <div class="card"><h3 style="margin-top:0">Last 24 h ${help("last 24 hours","Temperature history over the last 24 hours. Blue is measured temperature; dashed orange is the target. The bars show the percentage of time the boiler was on or off, including hot water. Open full history to choose another period.")} <a href="${hl}" style="font-size:13px">full history →</a></h3><div class="mini k">loading…</div></div>
       <details class="card"><summary>Raw JSON</summary><p class="k">The unprocessed device data returned by the service. It can contain identifiers; take care when sharing it.</p><pre>${esc(JSON.stringify({device:{...d,modules:undefined},module:mod},null,1))}</pre></details>`;
       const els=[...w.children];m.append(...els);
       setupOverride(els[0],d,mod);
       const mini=els[1].querySelector(".mini");
       const now=Math.floor(Date.now()/1000);
-      Hist.load(d._id,mod._id,now-86400,now,"30min").then(p=>mini.innerHTML=Hist.chart(p,{h:200})).catch(e=>mini.textContent=e);
+      Hist.loadChart(d._id,mod._id,now-86400,now,"30min").then(data=>mini.innerHTML=Hist.chart(data.points,{...data,h:200})).catch(e=>mini.textContent=e);
     }
     if(!devs.length)m.innerHTML='<div class="card">No device found.</div>';
     document.getElementById("upd").textContent="Updated "+new Date().toLocaleTimeString();

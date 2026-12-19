@@ -15,6 +15,7 @@
       <option value="custom">Custom…</option>
     </select>
     <span id="cust" style="display:none"><input type="date" id="d1"> → <input type="date" id="d2"></span>
+    <label class="history-toggle"><input id="show-activity" type="checkbox" checked> Heating activity</label>
     <button onclick="go()">Show</button>
     <button class="sec" onclick="probe()">How far back does my data go?</button>
   </div>
@@ -30,7 +31,7 @@
 <script src="/history.js"></script>
 <script>
 const $=i=>document.getElementById(i),q=new URLSearchParams(location.search);
-let dev=q.get("device_id"),mod=q.get("module_id");
+let dev=q.get("device_id"),mod=q.get("module_id"),chartRequest=0,chartData=null;
 const esc=s=>String(s??"").replace(/[&<>]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;"}[c]));
 $("range").onchange=()=>$("cust").style.display=$("range").value=="custom"?"":"none";
 async function init(){
@@ -46,14 +47,23 @@ async function init(){
 }
 function sel(){[dev,mod]=$("mod").value.split("|")}
 $("mod").onchange=()=>{sel();go()};
+function showChart(){
+  if(chartData)$("chart").innerHTML=Hist.chart(chartData.points,{...chartData,showActivity:$("show-activity").checked});
+}
+$("show-activity").onchange=showChart;
 async function go(){
+  const request = ++chartRequest;
   sel();
   const now=Math.floor(Date.now()/1000);let from,to=now;
   if($("range").value=="custom"){from=Date.parse($("d1").value)/1000;to=Date.parse($("d2").value)/1000+86399;if(!from||!to){$("info").textContent="Pick both dates";return}}
   else from=now-86400*$("range").value;
   const [scale]=Hist.scaleFor(to-from);
+  chartData=null;
   $("chart").textContent="Loading…";$("info").textContent=`Resolution: ${scale}`;
-  try{$("chart").innerHTML=Hist.chart(await Hist.load(dev,mod,from,to,scale))}catch(e){$("chart").innerHTML=`<span style="color:var(--bad)">${esc(e)}</span>`}
+  try{
+    const data=await Hist.loadChart(dev,mod,from,to,scale);
+    if(request===chartRequest){chartData=data;showChart()}
+  }catch(e){if(request===chartRequest)$("chart").innerHTML=`<span style="color:var(--bad)">${esc(e)}</span>`}
 }
 async function probe(){
   sel();$("info").textContent="Probing…";
