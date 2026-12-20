@@ -74,7 +74,7 @@ function harness(options = {}) {
       }
       reads.push({url, options: requestOptions});
       if (failRead) { failRead = false; throw new Error("Connection lost"); }
-      const data = {status: "ok", body: {devices: [
+      const data = {status: "ok", time_server: options.serviceTime, body: {devices: [
         {_id: "d", place: {timezone: options.timezone}, system_mode: system, setpoint_hwb: {setpoint_activate: boost},
           outdoor_temperature: {te: outdoor}, modules: [{_id: "m", therm_system_mode: options.moduleSystem, reachable, last_therm_seen: 1700000000, boiler_status: true, measured: {temperature: 20, setpoint_temp: reported},
           therm_program_list:schedulePrograms, setpoint_manual: {setpoint_activate: manual && !away, ...(manualEnd === undefined ? {} : {setpoint_endtime:manualEnd})}, setpoint_away: {setpoint_activate: away}}]},
@@ -95,6 +95,17 @@ function harness(options = {}) {
     setReachable(value) { reachable = value; }, setPrograms(value) { schedulePrograms = value; }, setNow(value) { now = value; },
     setManualEnd(value) { manualEnd = value; }, scheduleData:context.scheduleData, refreshClocks: context.refreshClocks, markup() { return markup; }};
 }
+
+test("dashboard status stays outside the shared navigation and updates after a read", async () => {
+  const pages = ["index.html", "history.html", "program.html", "setup.html"]
+    .map(path => fs.readFileSync(path, "utf8"));
+  const headers = pages.map(page => page.match(/<header>[\s\S]*?<\/header>/)[0].replace(' class="on"', ""));
+  assert.ok(headers.every(header => header === headers[0]));
+  assert.match(pages[0], /<\/header>\s*<div id="upd" class="k dashboard-updated"><\/div>/);
+  const h = harness({serviceTime: 1700000000});
+  await h.render();
+  assert.match(h.updated.textContent, /^Checked .* · Service data /);
+});
 
 test("help tooltips use hover and keyboard focus rather than click toggles", () => {
   const {help} = harness();

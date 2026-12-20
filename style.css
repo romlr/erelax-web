@@ -11,6 +11,8 @@ header nav{display:flex;align-items:center;flex-wrap:wrap;gap:10px}header nav a{
 main{max-width:1100px;margin:auto;padding:24px}
 .card{background:var(--card);border-radius:16px;padding:20px;margin-bottom:20px;box-shadow:0 4px 18px var(--shadow)}
 .k{color:var(--mut);font-size:12px;text-transform:uppercase;letter-spacing:.8px}
+.dashboard-updated{max-width:1100px;margin:auto;padding:16px 24px 0;text-align:right}
+.dashboard-updated:empty{display:none}
 .chips{display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-top:14px}
 .chip{background:var(--card2);border-radius:999px;padding:6px 14px;font-size:13px}
 .chip b{color:var(--tx)}.on-heat{background:var(--heat-bg);color:var(--acc)}
