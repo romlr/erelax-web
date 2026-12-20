@@ -4,16 +4,16 @@
 <link rel="stylesheet" href="/style.css">
 <link rel="icon" type="image/png" href="/erelax-logo.png">
 <script src="/theme.js"></script>
-<header><b class="brand"><img src="/erelax-logo.png" alt="">Vaillant eRELAX</b><nav><a href="/">Dashboard</a><a class="on" href="/history">History</a><a href="/program">Program</a><a href="/setup">Setup</a><button id="theme-toggle" class="theme-toggle" type="button">☀ Light mode</button></nav></header>
+<header><b class="brand"><img src="/erelax-logo.png" alt="">eRELAX</b><nav><a href="/">Dashboard</a><a class="on" href="/history">History</a><a href="/program">Program</a><a href="/setup">Setup</a><button id="theme-toggle" class="theme-toggle" type="button">☀ Light mode</button></nav></header>
 <main>
 <div class="card">
   <div class="history-toolbar">
     <label class="history-field">Thermostat<select id="mod"></select></label>
     <label class="history-field">Period<select id="range">
-      <option value="1">Last 24 hours</option><option value="7" selected>Last 7 days</option>
-      <option value="30">Last 30 days</option><option value="90">Last 3 months</option>
-      <option value="180">Last 6 months</option><option value="365">Last year</option><option value="1095">Last 3 years</option>
-      <option value="custom">Custom…</option>
+      <option value="0.25">Last 6 hours — raw (about 10 min, varies)</option><option value="1">Last 24 hours — 30 min</option><option value="7" selected>Last 7 days — 30 min</option>
+      <option value="30">Last 30 days — 3 h</option><option value="90">Last 3 months — 1 day</option>
+      <option value="180">Last 6 months — 1 day</option><option value="365">Last year — 1 day</option><option value="1095">Last 3 years — 1 week</option>
+      <option value="custom">Custom… — depends on dates</option>
     </select></label>
     <div id="cust" class="history-custom" hidden>
       <label class="history-field">From<input type="date" id="d1"></label>
@@ -28,7 +28,8 @@
 <div class="card"><div id="chart">Loading…</div></div>
 <div class="card k" style="text-transform:none;letter-spacing:0">
   <b>About depth:</b> Netatmo serves at most 1024 points per request. The page picks the resolution from the range:
-  30 min (≤14 days), 3 h (≤85 days), 1 day (≤700 days), 1 week (beyond) and pages through the data automatically.
+  raw (≤6 hours; timing varies), 30 min (≤14 days), 3 h (≤85 days), 1 day (≤700 days), 1 week (beyond).
+  Aggregated data is paged automatically. Raw data is limited to 1024 points.
   How long Netatmo actually keeps data depends on your account — use the button above to measure it.
 </div>
 </main>
@@ -95,7 +96,7 @@ async function go(){
   else from=now-86400*$("range").value;
   const [scale]=Hist.scaleFor(to-from);
   chartData=null;
-  $("chart").textContent="Loading…";$("info").textContent=`Resolution: ${scale}`;
+  $("chart").textContent="Loading…";$("info").textContent=`Resolution: ${scale === "max" ? "raw (timing varies; often about 10 min)" : scale}`;
   try{
     const data=await Hist.loadChart(dev,mod,from,to,scale);
     if(request===chartRequest){chartData=data;showChart()}

@@ -27,7 +27,7 @@ test("loads temperatures and draws on/off percentages for each reported interval
   assert.match(chart, /Heating on 0\.0%, off 100\.0%/);
   assert.match(chart, /Heating on 100\.0%, off 0\.0%/);
   assert.match(chart, /may include hot water/);
-  assert.match(chart, /viewBox="0 0 900 300"/);
+  assert.match(chart, /viewBox="0 0 900 360"/);
   assert.match(chart, /<text x="861"[^>]*>100%<\/text>/);
   assert.match(chart, /<text x="861"[^>]*>0%<\/text>/);
   const bars = [...chart.matchAll(/<g class="activity-bar chart-sample"[^>]*>([\s\S]*?)<\/g>/g)].map(m => m[1]);
@@ -46,6 +46,16 @@ test("loads temperatures and draws on/off percentages for each reported interval
   assert.match(css, /\.activity-fill\{[^}]*animation:activity-grow/);
   assert.match(css, /@keyframes activity-grow\{from\{transform:scaleY\(0\)\}to\{transform:scaleY\(1\)\}/);
   assert.match(css, /@media \(prefers-reduced-motion:reduce\)\{\.activity-fill\{animation:none\}/);
+});
+
+test("history charts angle all time labels by 45 degrees", () => {
+  const hist = history();
+  for (const options of [{}, {h: 200}]) {
+    const chart = hist.chart([{t: 100, temp: 20}, {t: 3700, temp: 21}], options);
+    const labels = [...chart.matchAll(/<text transform="translate\([\d.]+ ([\d.]+)\) rotate\(-45\)" text-anchor="end"[^>]*>[^<]+<\/text>/g)];
+    assert.equal(labels.length, 6);
+    assert.ok(labels.every(label => Number(label[1]) < (options.h || 300) + 60));
+  }
 });
 
 test("history checkbox updates the current chart without reloading data", async () => {
@@ -81,6 +91,93 @@ test("history checkbox updates the current chart without reloading data", async 
   elements.chart.toggle("showActivity", false);
   assert.equal(elements["show-activity"].checked, false);
   assert.equal(calls, 1);
+});
+
+test("six-hour preset automatically loads the last six hours", async () => {
+  const html = fs.readFileSync("history.html", "utf8");
+  const option = html.match(/<option value="([^"]+)">Last 6 hours[^<]*<\/option>/);
+  assert.ok(option);
+  const elements = {
+    mod: {value: "device|module"}, range: {value: option[1]}, cust: {hidden: false},
+    chart: {}, info: {}, "show-activity": {checked: true},
+  };
+  const calls = [];
+  const context = vm.createContext({
+    document: {getElementById: id => elements[id]},
+    location: {search: ""}, URLSearchParams,
+    Hist: {scaleFor: history().scaleFor, loadChart: (...args) => { calls.push(args); return Promise.resolve({points: []}); },
+      mount: () => {}},
+  });
+  const script = html.match(/<script>([\s\S]*?)<\/script>/)[1].replace(/init\(\);\s*$/, "");
+  vm.runInContext(script, context);
+  elements.range.onchange();
+  assert.equal(elements.cust.hidden, true);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0][3] - calls[0][2], 6 * 3600);
+  assert.equal(calls[0][4], "max");
+  assert.match(elements.info.textContent, /raw.*timing varies/);
+});
+
+test("period labels reflect the resolution used for each preset", () => {
+  const html = fs.readFileSync("history.html", "utf8");
+  const options = [...html.matchAll(/<option value="([^"]+)"(?: selected)?>([^<]+)<\/option>/g)];
+  const scales = {max: /raw.*10 min.*varies/, "30min": /30 min/, "3hours": /3 h/, "1day": /1 day/, "1week": /1 week/};
+  for (const [, value, label] of options) {
+    if (value === "custom") assert.match(label, /depends on dates/);
+    else assert.match(label, scales[history().scaleFor(Number(value) * 86400)[0]]);
+  }
+  assert.equal(options.length, 9);
+});
+
+test("raw history uses sample timestamps and reported preceding boiler intervals", async () => {
+  const urls = [];
+  const hist = history(async url => {
+    const params = new URL(url, "http://localhost").searchParams;
+    urls.push(params);
+    const body = params.get("type") === "temperature,sp_temperature" ?
+      {"1000": [20, 21], "1600": [20.5, 21], "4000": [21, 21]} :
+      {"1000": [300, 300], "1600": [600, 0], "4000": [0, 600]};
+    return {ok: true, json: async () => ({status: "ok", body})};
+  });
+  const data = await hist.loadChart("device", "module", 1000, 4000, "max");
+  assert.deepEqual(urls.map(params => params.get("type")).sort(), ["boileron,boileroff", "temperature,sp_temperature"]);
+  assert.ok(urls.every(params => params.get("scale") === "max"));
+  assert.deepEqual(Array.from(data.points, p => p.t), [1000, 1600, 4000]);
+  assert.deepEqual(Array.from(data.activity, p => [p.t, p.duration]), [[400, 600], [1000, 600], [3400, 600]]);
+  const chart = hist.chart(data.points, data);
+  assert.match(chart, /Measured 20°C · Target 21°C\nHeating activity 50\.0%/);
+  assert.match(chart, /Measured 20\.5°C · Target 21°C\nHeating activity 100\.0%/);
+});
+
+test("raw history reports malformed and truncated responses", async () => {
+  const malformed = history(async () => ({ok: true, json: async () => ({status: "ok", body: {bad: [20, 21]}})}));
+  await assert.rejects(malformed.load("d", "m", 0, 4000, "max"), /Unexpected raw history/);
+  const full = Object.fromEntries(Array.from({length: 1024}, (_, i) => [i + 1, [20, 21]]));
+  const truncated = history(async () => ({ok: true, json: async () => ({status: "ok", body: full})}));
+  await assert.rejects(truncated.load("d", "m", 0, 4000, "max"), /Too many raw measurements/);
+});
+
+test("raw temperatures remain visible when boiler data is unavailable", async () => {
+  const hist = history(async url => {
+    const type = new URL(url, "http://localhost").searchParams.get("type");
+    return type.startsWith("temperature") ?
+      {ok: true, json: async () => ({status: "ok", body: {"1000": [20, 21]}})} :
+      {ok: false, json: async () => ({error: "Boiler data unavailable"})};
+  });
+  const data = await hist.loadChart("d", "m", 0, 2000, "max");
+  assert.equal(data.points.length, 1);
+  assert.equal(data.activity.length, 0);
+  assert.match(hist.chart(data.points, data), /Boiler activity unavailable: Boiler data unavailable/);
+});
+
+test("history graph timestamps omit seconds", () => {
+  const t = Date.UTC(2026, 11, 20, 12, 34, 56) / 1000;
+  const chart = history().chart([{t, temp: 20, sp: 21}, {t: t + 600, temp: 20, sp: 21}],
+    {activity: [{t, duration: 600, on: 300, off: 300}]});
+  const minute = new Date(t * 1000).toLocaleString([], {year:"numeric", month:"numeric", day:"numeric", hour:"2-digit", minute:"2-digit"});
+  const withSeconds = new Date(t * 1000).toLocaleString();
+  assert.ok(chart.includes(minute));
+  assert.ok(!chart.includes(withSeconds));
 });
 
 test("preset ranges load automatically while custom dates wait for apply", async () => {

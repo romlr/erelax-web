@@ -4,8 +4,8 @@
 <link rel="stylesheet" href="/style.css">
 <link rel="icon" type="image/png" href="/erelax-logo.png">
 <script src="/theme.js"></script>
-<header><b class="brand"><img src="/erelax-logo.png" alt="">Vaillant eRELAX</b><nav><a class="on" href="/">Dashboard</a><a href="/history">History</a><a href="/program">Program</a><a href="/setup">Setup</a><button id="theme-toggle" class="theme-toggle" type="button">☀ Light mode</button></nav></header>
-<div id="upd" class="k dashboard-updated"></div>
+<header><b class="brand"><img src="/erelax-logo.png" alt="">eRELAX</b><nav><a class="on" href="/">Dashboard</a><a href="/history">History</a><a href="/program">Program</a><a href="/setup">Setup</a><button id="theme-toggle" class="theme-toggle" type="button">☀ Light mode</button></nav></header>
+<div class="dashboard-updated"><span id="upd" class="k"></span><button id="refresh-status" class="sec refresh-status" type="button" aria-label="Refresh thermostat status" title="Refresh thermostat status">🔄 Refresh</button></div>
 <div id="connection" class="connection-warning" role="status" hidden></div>
 <main id="m"><div class="card">Loading…</div></main>
 <script src="/history.js"></script>
@@ -113,6 +113,8 @@ function actionReported(action, module, device) {
 let applyingOverride = false;
 let awaitingConfirmation = false;
 let dashboardRevision = 0;
+let dashboardReadRevision = 0;
+let manualRefresh = false;
 const scheduleSyncs = new Set();
 const scheduleClocks = new Set();
 function refreshScheduleClocks() {
@@ -361,10 +363,11 @@ function dial(cur,target,heating,outdoor){
 async function render(fresh = false){
   const m=document.getElementById("m");
   const revision = dashboardRevision;
+  if ((!fresh && manualRefresh) || applyingOverride || awaitingConfirmation || scheduleSyncs.size) return;
+  const readRevision = ++dashboardReadRevision;
   try{
-    if (applyingOverride || awaitingConfirmation || scheduleSyncs.size) return;
     const s=await j(fresh ? "/api/status?fresh=1" : "/api/status"),devs=(s.body&&s.body.devices)||[];
-    if (applyingOverride || awaitingConfirmation || scheduleSyncs.size || revision !== dashboardRevision) return;
+    if (applyingOverride || awaitingConfirmation || scheduleSyncs.size || revision !== dashboardRevision || readRevision !== dashboardReadRevision) return;
     if (s.status !== "ok") throw new Error("Status unavailable.");
     const cards=document.createDocumentFragment();
     let thermostatCount=0;
@@ -405,7 +408,7 @@ async function render(fresh = false){
     else m.replaceChildren(cards);
     statusReceived(s);
     hasDashboard = true;
-  }catch(e){if(!applyingOverride && !awaitingConfirmation && !scheduleSyncs.size && revision === dashboardRevision){
+  }catch(e){if(!applyingOverride && !awaitingConfirmation && !scheduleSyncs.size && revision === dashboardRevision && readRevision === dashboardReadRevision){
     if(hasDashboard){
       const warning = document.getElementById("connection");
       warning.textContent = "Could not refresh status. Showing the last available data; this does not necessarily mean the thermostat is offline.";
@@ -418,5 +421,19 @@ function scheduleClockTick() {
   refreshScheduleClocks();
   setTimeout(scheduleClockTick, 60000 - Date.now() % 60000);
 }
+document.getElementById("refresh-status").addEventListener("click", async event => {
+  if (manualRefresh) return;
+  if (applyingOverride || awaitingConfirmation || scheduleSyncs.size) {
+    const warning = document.getElementById("connection");
+    warning.textContent = "Refresh is unavailable while a heating command is being confirmed.";
+    warning.hidden = false;
+    return;
+  }
+  const button = event.currentTarget;
+  manualRefresh = true;
+  button.disabled = true;
+  try { await render(true); }
+  finally { manualRefresh = false; button.disabled = false; }
+});
 render();setInterval(render,300000);setTimeout(scheduleClockTick,60000 - Date.now() % 60000);
 </script>

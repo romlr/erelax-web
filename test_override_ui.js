@@ -36,10 +36,10 @@ function harness(options = {}) {
   const card = {isConnected: true, querySelector: selector => selector === ".override" ? controls : nodes[selector]};
   const main = {innerHTML: "existing dashboard", replaceChildren(fragment) { this.children = fragment.children; }};
   const mini = element(), historyCalls = [];
-  const connection = element(), updated = element();
+  const connection = element(), updated = element(), refresh = element();
   const historyCard = {querySelector: selector => selector === ".mini" ? mini : null};
   const document = {
-    getElementById: id => id === "m" ? main : id === "connection" ? connection : id === "upd" ? updated : element(),
+    getElementById: id => id === "m" ? main : id === "connection" ? connection : id === "upd" ? updated : id === "refresh-status" ? refresh : element(),
     createDocumentFragment() { return {children: [], append(...children) { this.children.push(...children); }}; },
     createElement() {
       return {set innerHTML(html) {
@@ -87,7 +87,7 @@ function harness(options = {}) {
   vm.runInContext(`${script};globalThis.setup=setupOverride;globalThis.modeFor=modeFor;globalThis.modeClass=modeClass;globalThis.heatingFor=heatingFor;globalThis.dial=dial;globalThis.canResume=canResume;globalThis.scheduleReported=scheduleReported;globalThis.renderDashboard=render;globalThis.renderHelp=help;globalThis.refreshClocks=refreshScheduleClocks;globalThis.scheduleData=todayScheduleData`, context);
   context.setup(card, {_id: "d", system_mode: system, setpoint_hwb: {setpoint_activate: boost}, setpoint_default_duration: 120},
     {_id: "m", therm_system_mode: options.moduleSystem, measured: {setpoint_temp: reported}, setpoint_away: {setpoint_activate: false}});
-  return {nodes: exposedNodes, temperatureMessage, modeMessage, timers, writes, reads, main, mini, connection, updated, historyCalls, render: context.renderDashboard, help: context.renderHelp, modeFor: context.modeFor, modeClass: context.modeClass, heatingFor: context.heatingFor, dial: context.dial, canResume: context.canResume, scheduleReported: context.scheduleReported, setReported(value) { reported = value; },
+  return {nodes: exposedNodes, temperatureMessage, modeMessage, timers, writes, reads, main, mini, connection, updated, refresh, historyCalls, render: context.renderDashboard, help: context.renderHelp, modeFor: context.modeFor, modeClass: context.modeClass, heatingFor: context.heatingFor, dial: context.dial, canResume: context.canResume, scheduleReported: context.scheduleReported, setReported(value) { reported = value; },
     holdNextRead() { let release; readGate = new Promise(resolve => { release = resolve; }); return release; },
     failNextRead() { failRead = true; }, failNextRender() { failMarkup = true; },
     setOutcome(value) { outcome = value; }, setAway(value) { away = value; }, setManual(value) { manual = value; },
@@ -101,10 +101,58 @@ test("dashboard status stays outside the shared navigation and updates after a r
     .map(path => fs.readFileSync(path, "utf8"));
   const headers = pages.map(page => page.match(/<header>[\s\S]*?<\/header>/)[0].replace(' class="on"', ""));
   assert.ok(headers.every(header => header === headers[0]));
-  assert.match(pages[0], /<\/header>\s*<div id="upd" class="k dashboard-updated"><\/div>/);
+  assert.match(pages[0], /<\/header>\s*<div class="dashboard-updated"><span id="upd" class="k"><\/span><button id="refresh-status"[^>]*aria-label="Refresh thermostat status"[^>]*>🔄 Refresh<\/button>/);
   const h = harness({serviceTime: 1700000000});
   await h.render();
   assert.match(h.updated.textContent, /^Checked .* · Service data /);
+});
+
+test("refresh button fetches fresh status and prevents duplicate clicks", async () => {
+  const h = harness();
+  const release = h.holdNextRead();
+  const pending = h.refresh.click({currentTarget: h.refresh});
+  assert.equal(h.refresh.disabled, true);
+  assert.equal(h.reads[0].url, "/api/status?fresh=1");
+  await h.refresh.click({currentTarget: h.refresh});
+  await h.render();
+  assert.equal(h.reads.length, 1);
+  assert.equal(h.writes.length, 0);
+  release();
+  await pending;
+  assert.equal(h.refresh.disabled, false);
+  assert.match(h.updated.textContent, /^Checked /);
+});
+
+test("refresh failure is reported and the button can be used again", async () => {
+  const h = harness();
+  await h.render();
+  h.failNextRead();
+  await h.refresh.click({currentTarget: h.refresh});
+  assert.equal(h.refresh.disabled, false);
+  assert.equal(h.connection.hidden, false);
+  assert.match(h.connection.textContent, /Could not refresh status/);
+  await h.refresh.click({currentTarget: h.refresh});
+  assert.equal(h.connection.hidden, true);
+});
+
+test("refresh waits for heating command confirmation", async () => {
+  const h = harness();
+  await h.nodes[".plus"].click();
+  await h.refresh.click({currentTarget: h.refresh});
+  assert.equal(h.reads.length, 0);
+  assert.match(h.connection.textContent, /being confirmed/);
+  assert.equal(h.connection.hidden, false);
+});
+
+test("older dashboard reads cannot overwrite a manual refresh", async () => {
+  const h = harness();
+  const release = h.holdNextRead();
+  const older = h.render();
+  await h.refresh.click({currentTarget: h.refresh});
+  const refreshed = h.main.children;
+  release();
+  await older;
+  assert.equal(h.main.children, refreshed);
 });
 
 test("help tooltips use hover and keyboard focus rather than click toggles", () => {

@@ -207,6 +207,14 @@ def clear_cache():
         _cache_revision += 1
 
 
+def invalidate_status_cache():
+    global _cache_revision
+    key = ("api/getthermostatsdata", json.dumps(THERMOSTAT_DATA, sort_keys=True))
+    with _cache_lock:
+        _cache.pop(key, None)
+        _cache_revision += 1
+
+
 def api(path, data, ttl=30):
     key = (path, json.dumps(data, sort_keys=True))
     with _cache_lock:
@@ -595,8 +603,11 @@ class H(BaseHTTPRequestHandler):
                 config["CUSTOM_CLIENT"] = (CFG["CLIENT_ID"], CFG["CLIENT_SECRET"]) != DEFAULT_CLIENT
                 return self.send(200, config)
             if u.path == "/api/status":
-                return self.send(200, api("api/getthermostatsdata", THERMOSTAT_DATA,
-                                          ttl=0 if q.get("fresh") == "1" else 30))
+                fresh = q.get("fresh") == "1"
+                status = api("api/getthermostatsdata", THERMOSTAT_DATA, ttl=0 if fresh else 30)
+                if fresh:
+                    invalidate_status_cache()
+                return self.send(200, status)
             if u.path == "/api/homes":
                 return self.send(200, api("api/homesdata", {"gateway_types": "NAVaillant"}))
             if u.path == "/style.css":
@@ -615,11 +626,13 @@ class H(BaseHTTPRequestHandler):
                 return self.send(200, (HERE / "history.html").read_bytes(), "text/html; charset=utf-8")
             if u.path == "/api/measure":
                 scale = q.get("scale", "30min")
-                if scale not in ("30min", "3hours", "1day", "1week", "1month"):
+                if scale not in ("max", "30min", "3hours", "1day", "1week", "1month"):
                     raise ValueError("bad scale")
                 d = {"device_id": q["device_id"], "module_id": q["module_id"], "scale": scale,
                      "type": q.get("type", "temperature,sp_temperature"),
                      "real_time": "true", "limit": q.get("limit", "1024")}
+                if scale == "max":
+                    d["optimize"] = "false"
                 for k in ("date_begin", "date_end"):  # Netatmo returns at most 1024 points per call
                     if q.get(k):
                         d[k] = str(int(q[k]))

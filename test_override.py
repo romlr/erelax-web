@@ -57,7 +57,7 @@ class OverrideTests(unittest.TestCase):
                 body = response.read()
                 self.assertEqual(response.status, 200)
                 self.assertIn(b'<link rel="icon" type="image/png" href="/erelax-logo.png">', body)
-                self.assertIn(b'<img src="/erelax-logo.png" alt="">Vaillant eRELAX', body)
+                self.assertIn(b'<img src="/erelax-logo.png" alt="">eRELAX', body)
         conn.request("GET", "/erelax-logo.png")
         response = conn.getresponse()
         self.assertEqual(response.status, 200)
@@ -93,6 +93,20 @@ class OverrideTests(unittest.TestCase):
         response.read()
         conn.close()
         api.assert_not_called()
+
+    @patch.object(server, "api", return_value={"status": "ok", "body": {}})
+    def test_raw_history_requests_unoptimized_measurements(self, api):
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+        conn.request("GET", "/api/measure?device_id=device&module_id=module&scale=max&type=boileron%2Cboileroff&date_begin=1&date_end=2")
+        response = conn.getresponse()
+        self.assertEqual(response.status, 200)
+        response.read()
+        conn.close()
+        api.assert_called_once_with("api/getmeasure", {
+            "device_id": "device", "module_id": "module", "scale": "max",
+            "type": "boileron,boileroff", "real_time": "true", "limit": "1024",
+            "optimize": "false", "date_begin": "1", "date_end": "2",
+        }, ttl=60)
 
     def test_custom_client_secret_is_preserved_and_can_be_reset(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -183,6 +197,47 @@ class OverrideTests(unittest.TestCase):
         response.read()
         conn.close()
         api.assert_called_once_with("api/getthermostatsdata", server.THERMOSTAT_DATA, ttl=0)
+
+    @patch.object(server, "access_token", return_value="token")
+    @patch.object(server, "post", side_effect=[{"status": "old"}, {"status": "fresh"}, {"status": "new"}])
+    def test_explicit_refresh_invalidates_older_cached_status(self, post, token):
+        with patch.dict(server._cache, {"other": "retained"}, clear=True):
+            conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+            for path, expected in [("/api/status", "old"), ("/api/status?fresh=1", "fresh"),
+                                   ("/api/status", "new")]:
+                conn.request("GET", path)
+                response = conn.getresponse()
+                self.assertEqual(response.status, 200)
+                self.assertEqual(json.loads(response.read())["status"], expected)
+            conn.close()
+            self.assertEqual(server._cache["other"], "retained")
+            self.assertEqual(post.call_count, 3)
+
+    def test_refresh_prevents_inflight_status_read_repopulating_cache(self):
+        entered, release = threading.Event(), threading.Event()
+        def read(*args, **kwargs):
+            if threading.current_thread() is worker:
+                entered.set()
+                if not release.wait(5):
+                    raise TimeoutError("test read timed out")
+                return {"status": "old"}
+            return {"status": "fresh"}
+        worker = threading.Thread(target=lambda: server.api("api/getthermostatsdata", server.THERMOSTAT_DATA))
+        with patch.dict(server._cache, {}, clear=True), patch.object(server, "access_token", return_value="token"), \
+                patch.object(server, "post", side_effect=read):
+            worker.start()
+            try:
+                self.assertTrue(entered.wait(5))
+                conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+                conn.request("GET", "/api/status?fresh=1")
+                response = conn.getresponse()
+                self.assertEqual(json.loads(response.read())["status"], "fresh")
+                conn.close()
+            finally:
+                release.set()
+                worker.join(5)
+            self.assertFalse(worker.is_alive())
+            self.assertFalse(server._cache)
 
     @patch.object(server, "access_token", return_value="token")
     @patch.object(server, "post", return_value={"status": "ok"})

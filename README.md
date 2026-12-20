@@ -25,7 +25,8 @@ The app normally uses built-in Vaillant app credentials, so a Netatmo developer 
 - **Temperature:** `+` and `−` immediately request a 0.5°C adjustment, within 5–30°C, for two hours. **Return to schedule** ends a manual override.
 - **Modes:** Away, Winter, Summer and Frost protection affect the whole home. Winter and End away resume the schedule; Summer is hot water only. Hot water boost is available only when the boiler reports its state.
 - **Up to:** in schedule mode, this shows the next scheduled target-temperature change; in manual mode, it shows the reported override end time. A dash means no usable time is available, and some modes hide it. Times use the thermostat's reported time zone, or your computer's if unavailable. Overrides and system modes can affect actual heating.
-- **History:** choose a thermostat and period, including custom dates. Heating activity is calculated from reported boiler on/off time and may include hot water. Data availability and retention depend on Netatmo.
+- **Refresh:** request fresh thermostat status without changing heating settings. During command confirmation, wait for the current check to finish.
+- **History:** choose a thermostat and period, including custom dates. The six-hour view uses raw samples (often around 10 minutes apart); longer periods use averages. Heating activity is calculated from reported boiler on/off time and may include hot water. Data availability and retention depend on Netatmo.
 
 An accepted command is not proof that the thermostat applied it. The app checks fresh reported state and does not automatically retry writes.
 
